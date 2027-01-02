@@ -85,6 +85,7 @@ Error generating stack: `+c.message+`
       <div><b>QUALITY PRESET</b><button data-graphics="auto">AUTO</button><button data-graphics="low">LOW</button><button data-graphics="medium">MEDIUM</button><button data-graphics="high">HIGH</button><button data-graphics="max">MAX</button></div>
       <small id="graphics-description"></small>
       <div class="graphics-status" id="graphics-status"></div>
+      <details style="margin-top:12px"><summary style="cursor:pointer;color:#38e8ff;letter-spacing:1px">ADVANCED SYSTEMS</summary><p class="keys">Frustum culling · Occlusion culling · Draw Call batching · Level of Detail · Billboard imposters · Light baking · Object pooling · Procedural Generation · Mesh Quantization · Trim sheets · Tree Shaking · Audio Synthesis · GPU instancing · Volumetric Lighting (with fog)</p><div class="graphics-status" id="systems-status"></div></details>
     </div>
     <p class="keys"><b>MAX is locked to your choice.</b> Device detection and low frame rates never reduce a manual preset. AUTO is optional and can still adapt.</p>
     <div class="row"><button id="settings-back">BACK TO DRIVE</button></div>
@@ -4313,8 +4314,8 @@ const gaplineModelFiles={
   coral:{file:"bmw-m3-e92.glb",design:"coupe",length:4.62,width:1.92,height:1.35,wheels:"e92",paint:/^e92_paint$/i},
   kaiju:{file:"subaru-impreza.glb",design:"kaiju",length:4.60,width:1.90,height:1.42,wheels:"tire",paint:/^Car_Paint$/i},
   maraud:{file:"mustang-gt500.glb",design:"maraud",length:4.83,width:1.96,height:1.42,wheels:"gt500",paint:/^carpaint$/i,paintNodes:/^GT500\.?(?:Body|Door\.?[LR]|Trunk|Bumper\.?(?:Ft|Rr)|Hood|Fender\.?[LR])_/},
-  bella:{file:"ferrari-roma.glb",design:"bella",length:4.66,width:1.94,height:1.30,wheels:null,paint:/^(?:Ferrari_RomaRewardRecycled_2020Coloured_Material|Ferrari_RomaRewardRecycled_2020Paint_Material)$/i,paintNodes:/^(?:Coloured_Geo_lodA|body:?Paint_Geo_lodABody_lodA)_/},
-  e46:{file:"bmw-m3-need.glb",design:"e46",length:4.49,width:1.82,height:1.30,wheels:null,paint:/^caroceria$/i},
+  bella:{file:"ferrari-roma.glb",design:"bella",length:4.66,width:1.94,height:1.30,wheels:"roma",paint:/^(?:Ferrari_RomaRewardRecycled_2020Coloured_Material|Ferrari_RomaRewardRecycled_2020Paint_Material)$/i,paintNodes:/^(?:Coloured_Geo_lodA|body:?Paint_Geo_lodABody_lodA)_/},
+  e46:{file:"bmw-m3-need.glb",design:"e46",length:4.49,width:1.82,height:1.30,wheels:"need",paint:/^caroceria$/i},
   golf:{file:"golf-mk1.glb",design:"golf",length:4.20,width:1.78,height:1.35,wheels:"golf",paint:/^(?:Golf1|hatch)$/i,paintNodes:/^Golf_1_(?:arka|arki|door|fender|tailgate|body|hood)/},
   vector:{file:"gallardo-lp560.glb",design:"super",length:4.72,width:1.94,height:1.20,wheels:"gallardo",paint:/^gallardo_paint$/i}
 };
@@ -4326,8 +4327,10 @@ function gaplineModelSize(box){return box.getSize(new G())}
 function gaplineModelCandidates(scene,kind){
   const result=[];
   scene.traverse(node=>{
-    if(node.isMesh||!node.name)return;
+    if(!node.name)return;
     const name=node.name;
+    if(kind==="roma"&&node.parent?.name?.startsWith("Combined3DWheel")&&/^polySurface\d+$/.test(name)){result.push(node);return}
+    if(node.isMesh)return;
     if(kind==="e92"&&/^e92_wheel_05a_19x9/.test(name))result.push(node);
     if(kind==="tire"&&/^Tire(?:\d*)$/.test(name))result.push(node);
     if(kind==="golf"&&/^3_Wheel(?:\d*)$/.test(name))result.push(node);
@@ -4339,16 +4342,100 @@ function gaplineModelCandidates(scene,kind){
 function gaplineModelWheelEntries(normalized,candidates){
   normalized.updateWorldMatrix(true,true);
   return candidates.map(node=>{
-    const box=gaplineModelBox(node),world=gaplineModelCenter(box),local=normalized.worldToLocal(world.clone());
+    const box=new Fs().setFromObject(node,true),world=gaplineModelCenter(box),local=normalized.worldToLocal(world.clone());
     return{node,center:local};
   }).filter(entry=>Number.isFinite(entry.center.x)&&Number.isFinite(entry.center.y)&&Number.isFinite(entry.center.z));
 }
+function gaplineSeparateBrakeCandidates(scene,kind){
+  const result=[];
+  scene.traverse(node=>{
+    if(!node.name||node.isMesh)return;
+    const name=node.name;
+    // These assets keep some brake assemblies outside the wheel hierarchy.
+    if(kind==="roma"&&node.parent?.name?.startsWith("CombinedCalliper")&&/^polySurface\d+$/.test(name))result.push(node);
+    if(kind==="e92"&&/^amdb11_brakedisc/.test(name))result.push(node);
+    if(kind==="gt500"&&/^GT500\.?WheelBrake\.?(?:Ft|Bk)\.?[LR]$/.test(name))result.push(node);
+  });
+  return result;
+}
+function gaplineSplitCombinedWheels(normalized,scene){
+  const meshes=[];
+  scene.traverse(node=>{
+    if(!node.isMesh||!node.geometry?.attributes?.position)return;
+    const label=[node.name,node.parent?.name||""].join(" ");
+    if(/FRONT_TIRE|brake_disk|brembo|caliper/i.test(label))meshes.push(node);
+  });
+  if(!meshes.length)return[];
+  normalized.updateWorldMatrix(true,true);
+  const clusters=new Map(),point=new G();
+  for(const mesh of meshes){
+    if(!/FRONT_TIRE/i.test(mesh.name))continue;
+    const positions=mesh.geometry.attributes.position;
+    for(let i=0;i<positions.count;i++){
+      point.fromBufferAttribute(positions,i).applyMatrix4(mesh.matrixWorld);
+      normalized.worldToLocal(point);
+      if(Math.abs(point.x)<.12||Math.abs(point.z)<.35)continue;
+      const key=(point.x<0?0:1)+(point.z<0?0:2);
+      if(!clusters.has(key))clusters.set(key,{min:point.clone(),max:point.clone()});
+      const cluster=clusters.get(key);cluster.min.min(point);cluster.max.max(point);
+    }
+  }
+  if(clusters.size!==4)return[];
+  const centers=[...clusters.entries()].sort((a,b)=>a[0]-b[0]).map(([,cluster])=>cluster.min.clone().add(cluster.max).multiplyScalar(.5));
+  const wheels=centers.map(center=>{
+    const pivot=new bn(),spin=new bn();pivot.position.copy(center);normalized.add(pivot);pivot.add(spin);
+    return{pivot,spin,front:center.z<0};
+  });
+  normalized.updateWorldMatrix(true,true);
+  for(const mesh of meshes){
+    const geometry=mesh.geometry,index=geometry.index;
+    if(!index||Array.isArray(mesh.material))continue;
+    const buckets=centers.map(()=>[]),points=[new G(),new G(),new G()],center=new G();
+    for(let i=0;i<index.count;i+=3){
+      for(let j=0;j<3;j++){
+        points[j].fromBufferAttribute(geometry.attributes.position,index.getX(i+j)).applyMatrix4(mesh.matrixWorld);
+        normalized.worldToLocal(points[j]);
+      }
+      center.copy(points[0]).add(points[1]).add(points[2]).multiplyScalar(1/3);
+      let nearest=0,distance=Infinity;
+      for(let j=0;j<centers.length;j++){const d=center.distanceToSquared(centers[j]);if(d<distance){distance=d;nearest=j}}
+      for(let j=0;j<3;j++)buckets[nearest].push(index.getX(i+j));
+    }
+    for(let wheel=0;wheel<4;wheel++){
+      if(!buckets[wheel].length)continue;
+      const part=mesh.clone(false);part.geometry=geometry.clone();part.geometry.setIndex(buckets[wheel]);part.geometry.clearGroups();part.geometry.computeBoundingBox();part.geometry.computeBoundingSphere();
+      mesh.parent.add(part);normalized.updateWorldMatrix(true,true);
+      const target=/caliper|brembo/i.test(mesh.name+" "+mesh.parent?.name)?wheels[wheel].pivot:wheels[wheel].spin;
+      gaplineAttachPreservingMatrix(target,part);
+    }
+    if(index&&!Array.isArray(mesh.material))mesh.removeFromParent();
+  }
+  normalized.updateWorldMatrix(true,true);
+  return wheels;
+}
+function gaplineAttachPreservingMatrix(parent,object){
+  parent.updateWorldMatrix(true,false);object.updateWorldMatrix(true,false);
+  const matrix=parent.matrixWorld.clone().invert().multiply(object.matrixWorld);
+  object.removeFromParent();parent.add(object);object.matrix.copy(matrix);object.matrixAutoUpdate=false;
+  object.updateWorldMatrix(false,true);
+}
 function gaplineModelRig(normalized,scene,kind){
+  if(kind==="need")return gaplineSplitCombinedWheels(normalized,scene);
   if(!kind)return[];
   const candidates=gaplineModelCandidates(scene,kind);
   if(!candidates.length)return[];
   const entries=gaplineModelWheelEntries(normalized,candidates),clusters=[];
-  if(kind==="gallardo"){
+  if(kind==="roma"){
+    const groups=new Map();
+    for(const entry of entries){
+      const node=entry.node,key=[...node.position.toArray(),...node.quaternion.toArray()].map(v=>v.toFixed(5)).join(",");
+      if(!groups.has(key))groups.set(key,{center:entry.center.clone(),entries:[]});
+      const cluster=groups.get(key);
+      cluster.entries.push(entry);
+      cluster.center.lerp(entry.center,1/cluster.entries.length);
+    }
+    clusters.push(...groups.values());
+  }else if(kind==="gallardo"){
     for(const entry of entries){
       let cluster=clusters.find(item=>item.center.distanceTo(entry.center)<.28);
       if(!cluster){cluster={center:entry.center.clone(),entries:[]};clusters.push(cluster)}
@@ -4357,17 +4444,36 @@ function gaplineModelRig(normalized,scene,kind){
     }
   }else clusters.push(...entries.map(entry=>({center:entry.center,entries:[entry]})));
   if(clusters.length!==4)return[];
+  const separate=gaplineModelWheelEntries(normalized,gaplineSeparateBrakeCandidates(scene,kind)).map(entry=>{
+    let nearest=0,distance=Infinity;
+    for(let i=0;i<clusters.length;i++){
+      const d=entry.center.distanceToSquared(clusters[i].center);
+      if(d<distance){distance=d;nearest=i}
+    }
+    return{...entry,cluster:nearest};
+  });
   const wheels=[];
   try{
-    for(const cluster of clusters){
+    for(let clusterIndex=0;clusterIndex<clusters.length;clusterIndex++){
+      const cluster=clusters[clusterIndex];
       const pivot=new bn(),spin=new bn(),center=cluster.center.clone();
       pivot.position.copy(center);normalized.add(pivot);pivot.add(spin);normalized.updateWorldMatrix(true,true);
       // Calipers steer with the hub but do not rotate with the tire.
       for(const entry of cluster.entries){
         const calipers=[];
-        entry.node.traverse(node=>{if(node.isMesh&&/caliper/i.test(node.name))calipers.push(node)});
-        for(const caliper of calipers)pivot.attach(caliper);
-        spin.attach(entry.node);
+        entry.node.traverse(node=>{if(node.isMesh&&/caliper|calliper/i.test(node.name))calipers.push(node)});
+        for(const caliper of calipers)gaplineAttachPreservingMatrix(pivot,caliper);
+        gaplineAttachPreservingMatrix(spin,entry.node);
+      }
+      for(const entry of separate){
+        if(entry.cluster!==clusterIndex)continue;
+        // Roma and the Mustang keep their caliper assemblies outside the wheel hierarchy.
+        // The Mustang brake mesh is a combined hub-mounted assembly, so do not spin it.
+        if(kind==="roma"||kind==="gt500"){gaplineAttachPreservingMatrix(pivot,entry.node);continue}
+        const calipers=[];
+        entry.node.traverse(node=>{if(node.isMesh&&/caliper|calliper/i.test(node.name))calipers.push(node)});
+        for(const caliper of calipers)gaplineAttachPreservingMatrix(pivot,caliper);
+        gaplineAttachPreservingMatrix(spin,entry.node);
       }
       normalized.updateWorldMatrix(true,true);
       wheels.push({pivot,spin,front:center.z<0});
@@ -4386,7 +4492,7 @@ function gaplineInstallModel(r,id,scene,cfg){
   const sx=cfg.width/size.x,sy=cfg.height/size.y,sz=cfg.length/size.z;
   scene.scale.multiply(new G(sx,sy,sz));scene.updateMatrixWorld(true);
   box=gaplineModelBox(scene);const center=gaplineModelCenter(box);
-  scene.position.x-=center.x;scene.position.y-=box.min.y;scene.position.z-=center.z;
+  scene.position.x-=center.x;scene.position.y-=box.min.y;scene.position.z-=center.z;scene.updateMatrixWorld(true);
   const paint=rh({color:fe(color),metalness:.68,roughness:.34,clearcoat:1,clearcoatRoughness:.04,envMap:r.envMap,envMapIntensity:1.35});
   scene.traverse(node=>{
     if(!node.isMesh)return;
@@ -4401,6 +4507,7 @@ function gaplineInstallModel(r,id,scene,cfg){
     node.material=Array.isArray(node.material)?next:next[0];
   });
   const wheels=gaplineModelRig(normalized,scene,cfg.wheels);
+  if(wheels.length!==4)throw new Error("Incomplete wheel rig for "+id);
   te(root,$l(cfg.width+.35,cfg.length+.45),wm,0,.017,0);
   const imported={root,body,wheels,tail:gaplineLamp(16711680,1.1),sigL:gaplineLamp(16744448,.65),sigR:gaplineLamp(16744448,.65),paint,detail:[],len:cfg.length,halfW:cfg.width/2,mass:previous.mass,imported:true,model:scene};
   r.root.add(root);previous.root.removeFromParent();root.visible=false;r.bodies[id]=imported;
@@ -4465,7 +4572,7 @@ d_.emissive.set(0x3a1c12),d_.emissiveIntensity=.3;const gaplineHandFill=new Bc(f
   for(const[M,C]of[[p.band,.036],[p.strap,.016]])M.position.copy(w).addScaledVector(E,C),M.quaternion.setFromUnitVectors(M===p.band?Dn(0,0,1):my,E);
  }
 
-const u=A.rpm/a.redline,h=ge((u-.55)/.4,0,1)*11;f_.forEach((p,d)=>d<h&&!(u>.97&&y0%.12<.06)?p.material.color.setRGB(d<4?.1:4,d<8?2.6:.1,(d>7,.1)):p.material.color.setRGB(.006,.006,.008)),T0[0].rotation.z=2.35-ge(u,0,1)*4.7,T0[1].rotation.z=2.35-A.throttle*4.7,T0[2].rotation.z=2.35-r/100*4.7;const f=Math.pow(Math.max(0,Math.cos(A.s/34*Math.PI*2)),6);bm.intensity=t.tunnel?.25+Math.max(0,Math.cos(A.s/12*Math.PI*2))*.2:t.tod===2?.08+f*.55:t.tod===0?.25:.1,Sm.intensity=t.tod===1?.7:.42,e%3===0&&T_(A,a,r),e%8===0&&D_(A)}const hh=new bn;hh.position.copy(Se(760,320,.98));ln.add(hh);const Sg=eA(1100,.98),Kf=eA(360,.98);function Bm(s,t,e){const[A,a]=Da(512,256),r=ya(A);return te(hh,new cA(Sg,Kf),Be({map:r,transparent:!0,depthWrite:!1,blending:s,opacity:t}),0,0,e),{g:a,t:r}}const ec=Bm(Ta,.06,0);ec.g.strokeStyle="#9ab3ff30";ec.g.lineWidth=9;for(let s=0;s<6;s++)ec.g.beginPath(),ec.g.arc(me(60,450),340,me(120,240),3.7,5.7),ec.g.stroke();const Bg=Bm(Ls,.75,.002),zg=Bm(Ls,.75,.003),uT=[-.36,.06].map(s=>{const t=new bn;return t.position.set(s,-Kf/2-.02,.012),t.rotation.z=-1.5,hh.add(t),te(t,Nt(.01,.4,.006),Pi,0,.2,0),te(t,Nt(.018,.34,.01),Ca,0,.26,.004),t});let Ql=0;function C_(s){const t=zg.g,e=me(100,420),A=me(50,190);t.strokeStyle="#e8f4ff",t.lineWidth=1;for(let a=0;a<7+s;a++){let r=e,l=A,u=me(0,6.28);t.beginPath(),t.moveTo(r,l);for(let h=0;h<4;h++)u+=me(-.5,.5),r+=Math.cos(u)*me(5,6+s*2),l+=Math.sin(u)*me(5,6+s*2),t.lineTo(r,l);t.stroke()}zg.t.needsUpdate=!0}function b_(){for(const s of[Bg,zg])s.g.clearRect(0,0,512,256),s.t.needsUpdate=!0}function S_(s,t,e,A){if(!t&&Ql<.02){uT.forEach(l=>l.rotation.z=-1.5);return}const a=Bg.g;if(t)for(let l=0;l<4;l++){const u=me(0,512),h=me(0,256),f=me(.8,2.6);a.fillStyle="#b8d4ee88",a.beginPath(),a.ellipse(u,h,f*.8,f*(1+e/60),0,0,7),a.fill(),a.fillStyle="#fff",a.fillRect(u-f*.3,h-f*.4,1,1)}Ql=t?Ql+s*1.4:Math.max(0,Ql-s*1.4);const r=-1.5+(1-Math.cos(Ql*Math.PI))/2*1.8;a.save(),a.globalCompositeOperation="destination-out",a.lineWidth=46,a.strokeStyle="#000",uT.forEach(l=>{l.rotation.z=r;const u=h=>[(l.position.x-Math.sin(r)*h+Sg/2)/Sg*512,(Kf/2-(l.position.y+Math.cos(r)*h))/Kf*256];a.beginPath(),a.moveTo(...u(.09)),a.lineTo(...u(.44)),a.stroke()}),a.restore(),A%2===0&&(Bg.t.needsUpdate=!0)}const fT=9.81,bs=.34,wc=1.25,Ec=1.4,ys=wc+Ec,co=1.62,B_=[[wc,-co/2],[wc,co/2],[-Ec,-co/2],[-Ec,co/2]],Tc=[3.1,2.15,1.62,1.28,1.04,.86],z_=30/Math.PI,__={na:[[0,.45],[.15,.64],[.3,.8],[.45,.9],[.62,1],[.78,.97],[.9,.88],[1,.76]],turbo:[[0,.34],[.15,.45],[.3,.72],[.42,1],[.65,1],[.82,.9],[1,.7]],muscle:[[0,.7],[.15,.84],[.3,.96],[.5,1],[.7,.95],[.85,.84],[1,.68]],race:[[0,.4],[.2,.6],[.4,.78],[.6,.92],[.78,1],[.9,.97],[1,.86]]};function I_(s,t){if(t<=s[0][0])return s[0][1];for(let e=1;e<s.length;e++)if(t<=s[e][0])return s[e-1][1]+(s[e][1]-s[e-1][1])*(t-s[e-1][0])/(s[e][0]-s[e-1][0]);return s[s.length-1][1]}function L_(){const s={};return wy(s),s}function wy(s,t=22){Object.assign(s,{s:0,d:1.8,psi:0,u:t,v:0,r:0,gear:3,rpm:4200,shift:0,shiftDir:1,cool:0,steer:0,delta:0,ax:0,ay:0,roll:0,vroll:0,pitch:0,vpitch:0,heave:0,vheave:0,slip:0,slipF:0,slipR:0,throttle:0,brake:0,boost:0,fuel:1,oil:85,anim:0,tc:1,tcOn:!1,absOn:!1,escOn:!1,ffb:0,locked:!0,reversing:!1,bump:0,beta:0}),s.w=[0,1,2,3].map(()=>({omega:t/bs,alpha:0,temp:76,spin:0,abs:1,load:3500,angle:0}))}function qf(s,t,e){const A=s.gear+e;return A<1||A>6||s.shift>0||s.reversing||e<0&&s.rpm*Tc[A-1]/Tc[s.gear-1]>t.redline*1.01?!1:(s.gear=A,s.shift=t.shiftTime,s.shiftDir=e,s.anim=1,s.cool=.35,!0)}function R_(s,t,e){if(s.cool=Math.max(0,s.cool-e),s.shift>0||s.cool>0||s.reversing)return 0;const A=s.throttle>.7,a=t.redline*(A?.95:.72);if(s.rpm>a&&s.slipR<1.4&&s.gear<6&&s.brake<.2)return qf(s,t,1)?1:0;const r=t.redline*(s.brake>.3?.6:s.throttle>.9?.52:.38);return s.gear>1&&s.rpm<r&&s.rpm*Tc[s.gear-2]/Tc[s.gear-1]<t.redline*.9&&qf(s,t,-1)?-1:0}function hT(s,t){const e=(s%24+24)%24<.45?.5:0;return Math.sin(s*2.3+t*1.7)*.45+Math.sin(s*.71+t*4.1)*.55+e}function U_(s,t,e,A,a){const r=Math.max(Math.abs(s.u),3),l=Xx(s.s),u=(a.wet?1.02*t.wetGrip:1.36)*t.grip;if(!s.reversing&&A.brake>.3&&A.throttle<.1&&s.u<.8&&(s.reversing=!0),s.reversing&&A.throttle>.1&&s.u>-.3&&(s.reversing=!1),s.reversing){s.u=In(s.u,A.throttle>.1?0:-8*A.brake,A.throttle>.1?4:1.2,e),s.delta=In(s.delta,s.steer*.5,8,e),s.gear=1,s.v=0,s.ax=s.ay=0,s.slip=s.slipF=s.slipR=0,s.r=s.u*Math.tan(s.delta)/ys;const St=s.u*Math.cos(s.psi);s.s+=St*e,s.d+=s.u*Math.sin(s.psi)*e,s.psi+=(s.r-l*St)*e,s.rpm=950+Math.abs(s.u)*300,s.w.forEach(gt=>{gt.omega=s.u/bs,gt.alpha=0,gt.spin=0});return}const h=Math.min(.55,ys*u*fT/(r*r)+.075)*t.steer,f=Math.atan2(s.v,r);s.beta=f;const p=ge((s.u-4)/8,0,1);let d=s.steer*h;d+=(f*.72-s.r*.04)*p,Math.abs(s.steer)<.08&&(d+=(ge(l*ys-s.psi*.11,-.05,.05)+s.r*.018)*p),s.delta=In(s.delta,ge(d,-.55,.55),13*t.steer,e);const m=t.m,v=m*fT,w=1/t.soft,T=95e3*w*(m/1450),E=7600*Math.sqrt(w)*(m/1450),M=m*.42,C=.09;s.vroll+=(m*s.ay*(t.h-C)-T*s.roll-E*s.vroll)/M*e,s.roll+=s.vroll*e;const x=15e4*w*(m/1450),y=14500*Math.sqrt(w)*(m/1450);s.vpitch+=(m*s.ax*t.h-x*s.pitch-y*s.vpitch)/(m*1.25)*e,s.pitch+=s.vpitch*e;const U=hT(s.s,0)*ge(Math.abs(s.u)/40,0,1);s.bump=U,s.vheave+=(U*.9-s.heave*160*w-s.vheave*14)*e,s.heave+=s.vheave*e;const R=.72*s.u*s.u,z=(x*s.pitch+y*s.vpitch)/ys,L=T*s.roll+E*s.vroll,S=(L*.56+m*(Ec/ys)*s.ay*C)/co,b=(L*.44+m*(wc/ys)*s.ay*C)/co,Q=(v*Ec/ys+R*.45-z)/2,H=(v*wc/ys+R*.55+z)/2,$=[Q+S,Q-S,H+b,H-b],J=3.6*(t.redline/8e3)*t.finalTrim,At=(s.gear===6?t.sixth:Tc[s.gear-1])*J,N=(s.w[2].omega+s.w[3].omega)/2,X=Math.abs(N*At*z_),K=t.top+(A.boost?t.nitroTop:0),Pt=ge((K-s.u)/4,.07,1);s.boost=In(s.boost,A.throttle*ge((s.rpm-2200)/2600,0,1),A.throttle>s.boost?3.2:9,e);let vt=520*t.power*I_(__[t.engine],s.rpm/t.redline);t.engine==="turbo"&&(vt*=.74+.34*s.boost),vt*=1+.05*t.turbo*ge((s.u-30)/30,0,1),A.boost&&(vt*=1.4+.07*t.turbo);const F=Math.max(s.w[2].kappa||0,s.w[3].kappa||0);s.tc=In(s.tc,F>.13?ge(1-(F-.13)*5,.2,1):1,F>.13?40:8,e),s.tcOn=s.tc<.9&&A.throttle>.2;const nt=s.rpm<t.redline*.995?1:0;let pt=A.throttle*vt*Pt*nt*s.tc;pt-=(1-A.throttle)*(28+s.rpm*.011)*ge((s.rpm-1100)/900,0,1),s.shift=Math.max(0,s.shift-e);const Lt=.2;let Yt=0,at=0;if(s.locked=!s.shift&&X>1900,s.shift>0)s.rpm=In(s.rpm,ge(X,1e3,t.redline),s.shiftDir>0?18:24,e);else if(s.locked)s.rpm=ge(X,950,t.redline+120),Yt=pt*At*.9,at=Lt*At*At/2;else{const St=1100+A.throttle*3200;s.rpm=In(s.rpm,Math.max(X,St),9,e),Yt=Math.max(0,pt)*At*.9}const ht=ge((s.w[2].omega-s.w[3].omega)*170,-380-Math.abs(Yt)*.28,380+Math.abs(Yt)*.28);let Gt=0,Ht=0,Kt=0,Te=0,We=0,j=!1;const xt=v/4;for(let St=0;St<4;St++){const gt=s.w[St],[Ot,ce]=B_[St],re=St<2,O=Math.max(120,$[St]*(1+hT(s.s+Ot,ce)*.025*ge(s.u/40,0,1)));gt.load=O;const B=s.u-s.r*ce,et=s.v+s.r*Ot,ct=re?s.delta:0,yt=Math.cos(ct),ut=Math.sin(ct),ee=B*yt+et*ut,Qt=-B*ut+et*yt,$t=Math.max(Math.abs(ee),3);gt.alpha+=(Math.atan2(Qt,$t)-gt.alpha)*Math.min(1,$t*e/.32);const ne=(gt.omega*bs-ee)/$t;gt.kappa=ne;const zt=1-ge(((gt.temp-90)/180)**2,0,.14),Ut=u*O*ge(1-.085*(O/xt-1),.75,1.08)*zt,ae=ne/(a.wet?.085:.1),Vt=gt.alpha/(a.wet?.115:.138),kt=Math.hypot(ae,Vt)||1e-6,De=Ut*Math.sin(1.4*Math.atan(2.07*kt)),W=De*ae/kt,Rt=-De*Vt/kt,Ft=W*yt-Rt*ut,Wt=W*ut+Rt*yt;Gt+=Ft,Ht+=Wt,Kt+=Ot*Wt-ce*Ft,Te=Math.max(Te,kt),re&&(We+=-Rt*Math.max(-.2,1-Math.abs(Vt))/2);let _t=re?0:Yt/2+(St===2?-ht:ht),wt=A.brake*6400*(re?.31:.19)*t.brake*(t.m/1450);const qt=ne<-.12&&s.u>3&&A.brake>.1;gt.abs=In(gt.abs,qt?.2:1,qt?45:14,e),gt.abs<.85&&A.brake>.1&&(j=!0),wt*=gt.abs,!re&&A.hand&&(wt+=2600);const ve=1.3+(re?0:at),$e=1+e*bs*bs*Ut*27/(ve*$t);let Ie=gt.omega+e*(_t-W*bs)/ve/$e;const _n=e*wt/ve/$e;Ie=Math.abs(Ie)<=_n?0:Ie-Math.sign(Ie)*_n,gt.omega=Ie,gt.angle+=Ie*e;const SA=Math.abs(Rt*Qt)+Math.abs(W*(Ie*bs-ee));gt.temp+=(Math.min(12e3,SA)*75e-5-(gt.temp-62)*(.02+r*4e-4))*e,gt.spin=kt,re?s.slipF=St?Math.max(s.slipF,kt):kt:s.slipR=St>2?Math.max(s.slipR,kt):kt}if(s.slip=Te,s.absOn=j,s.ffb=ge(We/(v*.35),-1,1),s.escOn=!1,!A.hand&&s.u>9){const St=(a.wet?9:13)/s.u,gt=l*s.u+ge(s.u*s.delta/ys,-St,St),Ot=Math.abs(s.r)-Math.abs(gt)-.09,ce=Math.abs(f)-.075;if(Ot>0||ce>0){const re=ge(Math.max(Ot*6,ce*14),0,1);Kt+=(gt-s.r)*t.Iz*4.2*re,Ht-=s.v*m*1.4*re,s.escOn=re>.3}}Gt-=.42*s.u*Math.abs(s.u)+(s.u>.5?190:0),Ht-=1.5*s.v*Math.abs(s.v);const Tt=Gt/m,mt=Ht/m;s.ax=In(s.ax,Tt,25,e),s.ay=In(s.ay,mt,25,e),s.u+=(Tt+s.r*s.v)*e,s.v+=(mt-s.r*s.u)*e,s.r+=Kt/t.Iz*e,s.u<1&&A.throttle<.1&&(s.u=Math.max(0,s.u*.98),s.v*=.95,s.r*=.95),s.u=Math.max(s.u,-3);const Mt=s.u*Math.cos(s.psi)-s.v*Math.sin(s.psi);s.s+=Mt*e,s.d+=(s.u*Math.sin(s.psi)+s.v*Math.cos(s.psi))*e,s.psi+=(s.r-l*Mt)*e,s.psi=Math.atan2(Math.sin(s.psi),Math.cos(s.psi))}const N_=`
+const u=A.rpm/a.redline,h=ge((u-.55)/.4,0,1)*11;f_.forEach((p,d)=>d<h&&!(u>.97&&y0%.12<.06)?p.material.color.setRGB(d<4?.1:4,d<8?2.6:.1,(d>7,.1)):p.material.color.setRGB(.006,.006,.008)),T0[0].rotation.z=2.35-ge(u,0,1)*4.7,T0[1].rotation.z=2.35-A.throttle*4.7,T0[2].rotation.z=2.35-r/100*4.7;const f=Math.pow(Math.max(0,Math.cos(A.s/34*Math.PI*2)),6);bm.intensity=t.tunnel?.25+Math.max(0,Math.cos(A.s/12*Math.PI*2))*.2:t.tod===2?.08+f*.55:t.tod===0?.25:.1,Sm.intensity=t.tod===1?.7:.42,e%3===0&&T_(A,a,r),e%8===0&&D_(A)}const hh=new bn;hh.position.copy(Se(760,320,.98));ln.add(hh);const Sg=eA(1100,.98),Kf=eA(360,.98);function Bm(s,t,e){const[A,a]=Da(512,256),r=ya(A);return te(hh,new cA(Sg,Kf),Be({map:r,transparent:!0,depthWrite:!1,blending:s,opacity:t}),0,0,e),{g:a,t:r}}const ec=Bm(Ta,.06,0);ec.g.strokeStyle="#9ab3ff30";ec.g.lineWidth=9;for(let s=0;s<6;s++)ec.g.beginPath(),ec.g.arc(me(60,450),340,me(120,240),3.7,5.7),ec.g.stroke();const Bg=Bm(Ls,.75,.002),uT=[-.36,.06].map(s=>{const t=new bn;return t.position.set(s,-Kf/2-.02,.012),t.rotation.z=-1.5,hh.add(t),te(t,Nt(.01,.4,.006),Pi,0,.2,0),te(t,Nt(.018,.34,.01),Ca,0,.26,.004),t});let Ql=0;function b_(){Bg.g.clearRect(0,0,512,256),Bg.t.needsUpdate=!0}function S_(s,t,e,A){if(!t&&Ql<.02){uT.forEach(l=>l.rotation.z=-1.5);return}const a=Bg.g;if(t)for(let l=0;l<4;l++){const u=me(0,512),h=me(0,256),f=me(.8,2.6);a.fillStyle="#b8d4ee88",a.beginPath(),a.ellipse(u,h,f*.8,f*(1+e/60),0,0,7),a.fill(),a.fillStyle="#fff",a.fillRect(u-f*.3,h-f*.4,1,1)}Ql=t?Ql+s*1.4:Math.max(0,Ql-s*1.4);const r=-1.5+(1-Math.cos(Ql*Math.PI))/2*1.8;a.save(),a.globalCompositeOperation="destination-out",a.lineWidth=46,a.strokeStyle="#000",uT.forEach(l=>{l.rotation.z=r;const u=h=>[(l.position.x-Math.sin(r)*h+Sg/2)/Sg*512,(Kf/2-(l.position.y+Math.cos(r)*h))/Kf*256];a.beginPath(),a.moveTo(...u(.09)),a.lineTo(...u(.44)),a.stroke()}),a.restore(),A%2===0&&(Bg.t.needsUpdate=!0)}const fT=9.81,bs=.34,wc=1.25,Ec=1.4,ys=wc+Ec,co=1.62,B_=[[wc,-co/2],[wc,co/2],[-Ec,-co/2],[-Ec,co/2]],Tc=[3.1,2.15,1.62,1.28,1.04,.86],z_=30/Math.PI,__={na:[[0,.45],[.15,.64],[.3,.8],[.45,.9],[.62,1],[.78,.97],[.9,.88],[1,.76]],turbo:[[0,.34],[.15,.45],[.3,.72],[.42,1],[.65,1],[.82,.9],[1,.7]],muscle:[[0,.7],[.15,.84],[.3,.96],[.5,1],[.7,.95],[.85,.84],[1,.68]],race:[[0,.4],[.2,.6],[.4,.78],[.6,.92],[.78,1],[.9,.97],[1,.86]]};function I_(s,t){if(t<=s[0][0])return s[0][1];for(let e=1;e<s.length;e++)if(t<=s[e][0])return s[e-1][1]+(s[e][1]-s[e-1][1])*(t-s[e-1][0])/(s[e][0]-s[e-1][0]);return s[s.length-1][1]}function L_(){const s={};return wy(s),s}function wy(s,t=22){Object.assign(s,{s:0,d:1.8,psi:0,u:t,v:0,r:0,gear:3,rpm:4200,shift:0,shiftDir:1,cool:0,steer:0,delta:0,ax:0,ay:0,roll:0,vroll:0,pitch:0,vpitch:0,heave:0,vheave:0,slip:0,slipF:0,slipR:0,throttle:0,brake:0,boost:0,fuel:1,oil:85,anim:0,tc:1,tcOn:!1,absOn:!1,escOn:!1,ffb:0,locked:!0,reversing:!1,bump:0,beta:0}),s.w=[0,1,2,3].map(()=>({omega:t/bs,alpha:0,temp:76,spin:0,abs:1,load:3500,angle:0}))}function qf(s,t,e){const A=s.gear+e;return A<1||A>6||s.shift>0||s.reversing||e<0&&s.rpm*Tc[A-1]/Tc[s.gear-1]>t.redline*1.01?!1:(s.gear=A,s.shift=t.shiftTime,s.shiftDir=e,s.anim=1,s.cool=.35,!0)}function R_(s,t,e){if(s.cool=Math.max(0,s.cool-e),s.shift>0||s.cool>0||s.reversing)return 0;const A=s.throttle>.7,a=t.redline*(A?.95:.72);if(s.rpm>a&&s.slipR<1.4&&s.gear<6&&s.brake<.2)return qf(s,t,1)?1:0;const r=t.redline*(s.brake>.3?.6:s.throttle>.9?.52:.38);return s.gear>1&&s.rpm<r&&s.rpm*Tc[s.gear-2]/Tc[s.gear-1]<t.redline*.9&&qf(s,t,-1)?-1:0}function hT(s,t){const e=(s%24+24)%24<.45?.5:0;return Math.sin(s*2.3+t*1.7)*.45+Math.sin(s*.71+t*4.1)*.55+e}function U_(s,t,e,A,a){const r=Math.max(Math.abs(s.u),3),l=Xx(s.s),u=(a.wet?1.02*t.wetGrip:1.36)*t.grip;if(!s.reversing&&A.brake>.3&&A.throttle<.1&&s.u<.8&&(s.reversing=!0),s.reversing&&A.throttle>.1&&s.u>-.3&&(s.reversing=!1),s.reversing){s.u=In(s.u,A.throttle>.1?0:-8*A.brake,A.throttle>.1?4:1.2,e),s.delta=In(s.delta,s.steer*.5,8,e),s.gear=1,s.v=0,s.ax=s.ay=0,s.slip=s.slipF=s.slipR=0,s.r=s.u*Math.tan(s.delta)/ys;const St=s.u*Math.cos(s.psi);s.s+=St*e,s.d+=s.u*Math.sin(s.psi)*e,s.psi+=(s.r-l*St)*e,s.rpm=950+Math.abs(s.u)*300,s.w.forEach(gt=>{gt.omega=s.u/bs,gt.alpha=0,gt.spin=0,gt.angle+=gt.omega*e});return}const h=Math.min(.55,ys*u*fT/(r*r)+.075)*t.steer,f=Math.atan2(s.v,r);s.beta=f;const p=ge((s.u-4)/8,0,1);let d=s.steer*h;d+=(f*.72-s.r*.04)*p,Math.abs(s.steer)<.08&&(d+=(ge(l*ys-s.psi*.11,-.05,.05)+s.r*.018)*p),s.delta=In(s.delta,ge(d,-.55,.55),13*t.steer,e);const m=t.m,v=m*fT,w=1/t.soft,T=95e3*w*(m/1450),E=7600*Math.sqrt(w)*(m/1450),M=m*.42,C=.09;s.vroll+=(m*s.ay*(t.h-C)-T*s.roll-E*s.vroll)/M*e,s.roll+=s.vroll*e;const x=15e4*w*(m/1450),y=14500*Math.sqrt(w)*(m/1450);s.vpitch+=(m*s.ax*t.h-x*s.pitch-y*s.vpitch)/(m*1.25)*e,s.pitch+=s.vpitch*e;const U=hT(s.s,0)*ge(Math.abs(s.u)/40,0,1);s.bump=U,s.vheave+=(U*.9-s.heave*160*w-s.vheave*14)*e,s.heave+=s.vheave*e;const R=.72*s.u*s.u,z=(x*s.pitch+y*s.vpitch)/ys,L=T*s.roll+E*s.vroll,S=(L*.56+m*(Ec/ys)*s.ay*C)/co,b=(L*.44+m*(wc/ys)*s.ay*C)/co,Q=(v*Ec/ys+R*.45-z)/2,H=(v*wc/ys+R*.55+z)/2,$=[Q+S,Q-S,H+b,H-b],J=3.6*(t.redline/8e3)*t.finalTrim,At=(s.gear===6?t.sixth:Tc[s.gear-1])*J,N=(s.w[2].omega+s.w[3].omega)/2,X=Math.abs(N*At*z_),K=t.top+(A.boost?t.nitroTop:0),Pt=ge((K-s.u)/4,.07,1);s.boost=In(s.boost,A.throttle*ge((s.rpm-2200)/2600,0,1),A.throttle>s.boost?3.2:9,e);let vt=520*t.power*I_(__[t.engine],s.rpm/t.redline);t.engine==="turbo"&&(vt*=.74+.34*s.boost),vt*=1+.05*t.turbo*ge((s.u-30)/30,0,1),A.boost&&(vt*=1.4+.07*t.turbo);const F=Math.max(s.w[2].kappa||0,s.w[3].kappa||0);s.tc=In(s.tc,F>.13?ge(1-(F-.13)*5,.2,1):1,F>.13?40:8,e),s.tcOn=s.tc<.9&&A.throttle>.2;const nt=s.rpm<t.redline*.995?1:0;let pt=A.throttle*vt*Pt*nt*s.tc;pt-=(1-A.throttle)*(28+s.rpm*.011)*ge((s.rpm-1100)/900,0,1),s.shift=Math.max(0,s.shift-e);const Lt=.2;let Yt=0,at=0;if(s.locked=!s.shift&&X>1900,s.shift>0)s.rpm=In(s.rpm,ge(X,1e3,t.redline),s.shiftDir>0?18:24,e);else if(s.locked)s.rpm=ge(X,950,t.redline+120),Yt=pt*At*.9,at=Lt*At*At/2;else{const St=1100+A.throttle*3200;s.rpm=In(s.rpm,Math.max(X,St),9,e),Yt=Math.max(0,pt)*At*.9}const ht=ge((s.w[2].omega-s.w[3].omega)*170,-380-Math.abs(Yt)*.28,380+Math.abs(Yt)*.28);let Gt=0,Ht=0,Kt=0,Te=0,We=0,j=!1;const xt=v/4;for(let St=0;St<4;St++){const gt=s.w[St],[Ot,ce]=B_[St],re=St<2,O=Math.max(120,$[St]*(1+hT(s.s+Ot,ce)*.025*ge(s.u/40,0,1)));gt.load=O;const B=s.u-s.r*ce,et=s.v+s.r*Ot,ct=re?s.delta:0,yt=Math.cos(ct),ut=Math.sin(ct),ee=B*yt+et*ut,Qt=-B*ut+et*yt,$t=Math.max(Math.abs(ee),3);gt.alpha+=(Math.atan2(Qt,$t)-gt.alpha)*Math.min(1,$t*e/.32);const ne=(gt.omega*bs-ee)/$t;gt.kappa=ne;const zt=1-ge(((gt.temp-90)/180)**2,0,.14),Ut=u*O*ge(1-.085*(O/xt-1),.75,1.08)*zt,ae=ne/(a.wet?.085:.1),Vt=gt.alpha/(a.wet?.115:.138),kt=Math.hypot(ae,Vt)||1e-6,De=Ut*Math.sin(1.4*Math.atan(2.07*kt)),W=De*ae/kt,Rt=-De*Vt/kt,Ft=W*yt-Rt*ut,Wt=W*ut+Rt*yt;Gt+=Ft,Ht+=Wt,Kt+=Ot*Wt-ce*Ft,Te=Math.max(Te,kt),re&&(We+=-Rt*Math.max(-.2,1-Math.abs(Vt))/2);let _t=re?0:Yt/2+(St===2?-ht:ht),wt=A.brake*6400*(re?.31:.19)*t.brake*(t.m/1450);const qt=ne<-.12&&s.u>3&&A.brake>.1;gt.abs=In(gt.abs,qt?.2:1,qt?45:14,e),gt.abs<.85&&A.brake>.1&&(j=!0),wt*=gt.abs,!re&&A.hand&&(wt+=2600);const ve=1.3+(re?0:at),$e=1+e*bs*bs*Ut*27/(ve*$t);let Ie=gt.omega+e*(_t-W*bs)/ve/$e;const _n=e*wt/ve/$e;Ie=Math.abs(Ie)<=_n?0:Ie-Math.sign(Ie)*_n,gt.omega=Ie,gt.angle+=Ie*e;const SA=Math.abs(Rt*Qt)+Math.abs(W*(Ie*bs-ee));gt.temp+=(Math.min(12e3,SA)*75e-5-(gt.temp-62)*(.02+r*4e-4))*e,gt.spin=kt,re?s.slipF=St?Math.max(s.slipF,kt):kt:s.slipR=St>2?Math.max(s.slipR,kt):kt}if(s.slip=Te,s.absOn=j,s.ffb=ge(We/(v*.35),-1,1),s.escOn=!1,!A.hand&&s.u>9){const St=(a.wet?9:13)/s.u,gt=l*s.u+ge(s.u*s.delta/ys,-St,St),Ot=Math.abs(s.r)-Math.abs(gt)-.09,ce=Math.abs(f)-.075;if(Ot>0||ce>0){const re=ge(Math.max(Ot*6,ce*14),0,1);Kt+=(gt-s.r)*t.Iz*4.2*re,Ht-=s.v*m*1.4*re,s.escOn=re>.3}}Gt-=.42*s.u*Math.abs(s.u)+(s.u>.5?190:0),Ht-=1.5*s.v*Math.abs(s.v);const Tt=Gt/m,mt=Ht/m;s.ax=In(s.ax,Tt,25,e),s.ay=In(s.ay,mt,25,e),s.u+=(Tt+s.r*s.v)*e,s.v+=(mt-s.r*s.u)*e,s.r+=Kt/t.Iz*e,s.u<1&&A.throttle<.1&&(s.u=Math.max(0,s.u*.98),s.v*=.95,s.r*=.95),s.u=Math.max(s.u,-3);const Mt=s.u*Math.cos(s.psi)-s.v*Math.sin(s.psi);s.s+=Mt*e,s.d+=(s.u*Math.sin(s.psi)+s.v*Math.cos(s.psi))*e,s.psi+=(s.r-l*Mt)*e,s.psi=Math.atan2(Math.sin(s.psi),Math.cos(s.psi))}const N_=`
 class Engine extends AudioWorkletProcessor {
   static get parameterDescriptors() {
     return [
@@ -4669,6 +4776,9 @@ function O_() {
     gears: toneVoice('sine', 500),
     horn1: toneVoice('square', 370),
     horn2: toneVoice('square', 466),
+    // A quiet procedural pad complements the synthesized engine and effects.
+    pad1: toneVoice('sine', 110),
+    pad2: toneVoice('triangle', 164.81),
     tunnelSend: reverbSend
   };
   const fallback = () => {
@@ -4752,7 +4862,13 @@ function F_(s) {
     e(Ee.gears.g, l ? ge(r / 80, 0, 1) * .0035 * (.4 + A.throttle) : 0),
     e(Ee.horn1.g, s.horn ? .045 : 0, .01),
     e(Ee.horn2.g, s.horn ? .045 : 0, .01),
-    e(Ee.tunnelSend.gain, (s.tunnelMix || 0) * (l ? .3 : .22), .12),
+    e(Ee.tunnelSend.gain, (s.tunnelMix || 0) * (l ? .3 : .22), .12));
+  const padRoot = s.tod === 2 ? 55 : s.tod === 0 ? 65.41 : 82.41,
+    padDrift = 1 + Math.sin(t * .17) * .015;
+  (e(Ee.pad1.f, padRoot * padDrift, .4),
+    e(Ee.pad2.f, padRoot * 1.5 * padDrift, .4),
+    e(Ee.pad1.g, l ? .006 : .012, .3),
+    e(Ee.pad2.g, l ? .004 : .009, .3),
     e(Ee.master.gain, nc ? 0 : .85));
 }
 function pi(s, t, e, A = 'lowpass') {
@@ -5069,13 +5185,647 @@ function tI(){
     t.renderTarget1.samples=t.renderTarget2.samples=samples,t.renderTarget1.dispose(),t.renderTarget2.dispose(),t.setPixelRatio(l),t.setSize(a,r),
     fxaa.uniforms.resolution.value.set(Math.max(1,a*l),Math.max(1,r*l)),fxaa.enabled=fxaaEnabled
   },render(){t.render()}}
-}function eI(){const s=k=>document.getElementById(k),t=(k,Bt)=>{const jt=s(k);jt.textContent!==String(Bt)&&(jt.textContent=Bt)},e=k=>"$"+Math.floor(k).toLocaleString();s("stage").appendChild(Nn.domElement);const A=new tD(96),a=new ZT(.5,500,A);Bn.add(a);const r=t_(A.texture),l=new bn;r.root.add(l),l.add(ln);const u=e_(r.root),h=Z_(r.root),f=$z(24),p=tI(),d=L_();let m=Cf(),v="menu",w=1,T=!0,E=0,M=0,C=1,x=0,y=60,U=0,R=0,z=0,L=0,S=0,b=0,Q=0,H=0,$=0,J=qe.cash,At=0;gaplineEnsureModel(r,qe.car);const N={p:Dn(0,0,0),v:Dn(0,0,0)},X={car:d,spec:m,nitro:y,inside:!0,tunnel:!1,tunnelMix:0,wet:!1,boosting:!1,passing:0,horn:!1,tod:2};function K(k,Bt="#fff"){const jt=s("pop");jt.textContent=k,jt.style.color=Bt,b=1.4}function Pt(){t("mode",`STANDARD · ${T?"AUTO":"MANUAL"} · ${fi?"WET":"DRY"}`),document.body.classList.toggle("manual",!T)}function vt(k,Bt,jt){let le=!1;for(let Me=0;Me<30&&!le;Me++)k.lane=Math.random()*4|0,k.s=d.s+me(Bt,jt),le=!f.some(xe=>xe!==k&&xe.s!==void 0&&Math.abs(xe.d-kr[k.lane])<2.5&&Math.abs(xe.s-k.s)<26);le||(k.s=d.s+Cs+me(0,90)),k.d=kr[k.lane],k.v0=(k.truck?19:19+k.lane*2.6)+me(-1.5,2),Object.assign(k,{v:k.v0,acc:0,lat:0,kick:0,spin:0,signal:0,wait:0,think:me(2,9),brakeT:0,angle:0})}function F(k,Bt){const jt=(le,Me,xe)=>{if(Math.abs(Me-kr[Bt])>2.4)return!0;const wn=le-k.s;return wn>0?wn>14+Math.max(0,k.v-xe)*2:-wn>11+Math.max(0,xe-k.v)*2.2};return jt(d.s,d.d,d.u)&&f.every(le=>le===k||jt(le.s,le.d,le.v)&&!(le.lane===Bt&&Math.abs(le.s-k.s)<20))}function nt(k,Bt){let jt=1e4,le=k.v0;const Me=(ue,Ce,Gn,vi,$i)=>{if(ue<=k.s||Math.abs(Ce-k.d)>2.2&&$i!==k.lane)return;const Mi=ue-k.s-(vi+k.len)/2;Mi<jt&&(jt=Mi,le=Gn)};for(const ue of f)ue!==k&&Me(ue.s,ue.d,ue.v,ue.len,ue.lane);Me(d.s,d.d,d.u,4.5,-1);const xe=2.5+k.v*1.1+k.v*(k.v-le)/6;k.acc=ge(2*(1-(k.v/k.v0)**4-(Math.max(0,xe)/Math.max(jt,1))**2),-8.5,2);const wn=k.s-d.s;if(!k.brakeT&&v==="play"&&!k.truck&&wn>35&&wn<90&&Math.random()<Bt*.012&&(k.brakeT=1.2),k.brakeT&&(k.brakeT=Math.max(0,k.brakeT-Bt),k.v>10&&(k.acc=Math.min(k.acc,-6))),k.v=Math.max(0,k.v+k.acc*Bt),k.truck?k.v=Math.min(k.v,22):H%120>85&&(k.v=Math.min(k.v,k.v0*.75)),k.s+=k.v*Bt,k.think-=Bt,k.wait>0)k.wait-=Bt,k.wait<=0&&(F(k,k.next)?k.lane=k.next:k.signal=0);else if(k.think<=0&&Math.abs(k.d-kr[k.lane])<.1&&(k.signal=0,k.think=me(3,10),jt<45||Math.random()<.2)){const ue=k.lane+(k.lane===0?1:k.lane===3||Math.random()<.5?-1:1);F(k,ue)&&(k.next=ue,k.wait=1.2,k.signal=Math.sign(ue-k.lane))}const Ct=kr[k.lane]-k.d;k.lat=In(k.lat,ge(Ct*1.3,-1.6,1.6),4,Bt),k.kick=In(k.kick,0,2.2,Bt),k.spin=In(k.spin,0,1.6,Bt),k.d=ge(k.d+(k.lat+k.kick)*Bt,-7.4,7.4),k.wait<=0&&Math.abs(Ct)<.15&&(k.signal=0)}function pt(){m=X.spec=Cf(),wy(d,22),M=0,C=1,x=0,y=60,U=0,R=0,z=0,L=0,S=0,f.forEach(k=>{k.s=void 0,k.d=99}),f.forEach(k=>vt(k,40,Cs)),b_()}const Lt=()=>[d.u*Math.cos(d.psi)-d.v*Math.sin(d.psi),d.u*Math.sin(d.psi)+d.v*Math.cos(d.psi)];function Yt(k,Bt){d.u=k*Math.cos(d.psi)+Bt*Math.sin(d.psi),d.v=-k*Math.sin(d.psi)+Bt*Math.cos(d.psi)}const at=()=>Math.max(0,d.s-R)/1609,ht=()=>1.5*(1+Math.min(5,at())*.25)*(mA===2?1.25:1)*(fi?1.25:1);function Gt(k=1){
+}
+// Advanced rendering and audio systems. These helpers use the Three.js classes
+// already bundled by the single-file build; no runtime CDN dependency is needed.
+const gaplineDrawBatchStats = { sourceParts: 0, batches: 0, mergedParts: 0, quantized: 0 };
+
+function gaplineBatchAttribute(attribute) {
+  const size = attribute.itemSize, values = new Float32Array(attribute.count * size);
+  for (let i = 0; i < attribute.count; i++) {
+    values[i * size] = attribute.getX(i);
+    if (size > 1) values[i * size + 1] = attribute.getY(i);
+    if (size > 2) values[i * size + 2] = attribute.getZ(i);
+    if (size > 3) values[i * size + 3] = attribute.getW(i);
+  }
+  return new _e(values, size);
+}
+
+function gaplineNormalizedBatchGeometry(geometry) {
+  if (!geometry?.attributes?.position) return null;
+  const result = geometry.index ? geometry.toNonIndexed() : geometry.clone();
+  for (const name of Object.keys(result.attributes))
+    if (!["position", "normal", "uv"].includes(name)) result.deleteAttribute(name);
+  result.morphAttributes = {};
+  result.morphTargetsRelative = false;
+  if (!result.attributes.normal) result.computeVertexNormals();
+  const count = result.attributes.position.count;
+  if (!result.attributes.uv) result.setAttribute("uv", new _e(new Float32Array(count * 2), 2));
+  for (const name of ["position", "normal", "uv"])
+    result.setAttribute(name, gaplineBatchAttribute(result.attributes[name]));
+  result.clearGroups();
+  result.boundingBox = null;
+  result.boundingSphere = null;
+  return result;
+}
+
+function gaplineQuantizeBatchGeometry(geometry, levels = 4096) {
+  if (geometry.userData.gaplineQuantized) return geometry;
+  geometry.computeBoundingBox();
+  const box = geometry.boundingBox, size = box.getSize(new G());
+  const extent = Math.max(size.x, size.y, size.z);
+  if (!(extent > 0)) return geometry;
+  const quantum = extent / levels, positions = geometry.attributes.position;
+  for (let i = 0; i < positions.count; i++) {
+    const x = positions.getX(i), y = positions.getY(i), z = positions.getZ(i);
+    positions.setXYZ(i, Math.round(x / quantum) * quantum, Math.round(y / quantum) * quantum, Math.round(z / quantum) * quantum);
+  }
+  positions.needsUpdate = true;
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  geometry.userData.gaplineQuantized = true;
+  geometry.userData.gaplineQuantizationLevels = levels;
+  gaplineDrawBatchStats.quantized++;
+  // Keep indices in the smaller format whenever the vertex count permits it.
+  if (geometry.index && geometry.index.array instanceof Uint32Array && positions.count <= 65535) {
+    const indices = new Array(geometry.index.count);
+    for (let i = 0; i < indices.length; i++) indices[i] = geometry.index.getX(i);
+    geometry.setIndex(indices);
+  }
+  return geometry;
+}
+
+function gaplineBatchEnvironmentParts(parts) {
+  gaplineDrawBatchStats.sourceParts += parts.length;
+  const groups = new Map();
+  for (const part of parts) {
+    const material = Array.isArray(part.material) ? part.material[0] : part.material;
+    if (!material) continue;
+    const key = material.uuid || material.name || "material";
+    if (!groups.has(key)) groups.set(key, { material, parts: [] });
+    groups.get(key).parts.push(part);
+  }
+  const result = [];
+  for (const group of groups.values()) {
+    const normalized = group.parts.map((part) => ({
+      ...part,
+      geometry: gaplineNormalizedBatchGeometry(part.geometry),
+      material: group.material,
+    })).filter((part) => part.geometry);
+    if (!normalized.length) continue;
+    if (normalized.length === 1) {
+      gaplineQuantizeBatchGeometry(normalized[0].geometry);
+      result.push(normalized[0]);
+      gaplineDrawBatchStats.batches++;
+      continue;
+    }
+    const merged = ez(normalized.map((part) => part.geometry));
+    if (!merged) {
+      result.push(...normalized);
+      gaplineDrawBatchStats.batches += normalized.length;
+      continue;
+    }
+    gaplineQuantizeBatchGeometry(merged);
+    result.push({ geometry: merged, material: group.material, name: `Gapline batch · ${group.material.name || group.material.uuid}` });
+    gaplineDrawBatchStats.batches++;
+    gaplineDrawBatchStats.mergedParts += normalized.length;
+  }
+  return result;
+}
+
+function gaplineTrimUV(geometry, tile, columns = 2, rows = 2) {
+  const uv = geometry.attributes.uv;
+  if (!uv) return geometry;
+  const x = tile % columns, y = Math.floor(tile / columns);
+  for (let i = 0; i < uv.count; i++)
+    uv.setXY(i, (x + uv.getX(i)) / columns, (y + uv.getY(i)) / rows);
+  uv.needsUpdate = true;
+  return geometry;
+}
+
+function gaplineMakeTrimSheet() {
+  const texture = Kn(512, 512, (ctx) => {
+    const tiles = [
+      ["#e85d75", "MIAMI", "#fff1d6"],
+      ["#315b70", "OCEAN", "#bfefff"],
+      ["#6b4c3b", "BRICK", "#f1d0a8"],
+      ["#252b46", "NEON", "#ff8bd8"],
+    ];
+    for (let i = 0; i < 4; i++) {
+      const x = (i % 2) * 256, y = Math.floor(i / 2) * 256, [background, label, foreground] = tiles[i];
+      ctx.fillStyle = background;
+      ctx.fillRect(x, y, 256, 256);
+      ctx.strokeStyle = foreground;
+      ctx.lineWidth = 8;
+      ctx.strokeRect(x + 12, y + 12, 232, 232);
+      ctx.fillStyle = foreground;
+      ctx.font = "bold 42px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, x + 128, y + 128);
+      ctx.font = "18px sans-serif";
+      ctx.fillText("GAPLINE / 305", x + 128, y + 180);
+    }
+  }, true);
+  return { texture, material: je({ map: texture, roughness: .72, metalness: .18 }) };
+}
+
+function gaplineInstanceBounds(mesh) {
+  const geometry = mesh.geometry;
+  if (!geometry?.attributes?.position || !mesh.getMatrixAt) return;
+  if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+  const bounds = new qi(), sphere = new qi(), matrix = new ze();
+  bounds.makeEmpty();
+  for (let i = 0; i < mesh.count; i++) {
+    mesh.getMatrixAt(i, matrix);
+    const e = matrix.elements;
+    const scale = Math.sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+    if (scale < .001) continue;
+    sphere.copy(geometry.boundingSphere).applyMatrix4(matrix);
+    bounds.union(sphere);
+  }
+  if (bounds.radius < 0) bounds.set(new G(), 0);
+  mesh.boundingSphere = bounds;
+}
+
+function gaplineSegmentBox(origin, target, box) {
+  let near = 0, far = 1;
+  for (const axis of ["x", "y", "z"]) {
+    const direction = target[axis] - origin[axis];
+    if (Math.abs(direction) < 1e-7) {
+      if (origin[axis] < box.min[axis] || origin[axis] > box.max[axis]) return false;
+      continue;
+    }
+    let a = (box.min[axis] - origin[axis]) / direction;
+    let b = (box.max[axis] - origin[axis]) / direction;
+    if (a > b) [a, b] = [b, a];
+    near = Math.max(near, a);
+    far = Math.min(far, b);
+    if (near > far) return false;
+  }
+  return near > .025 && near < .94 && far > near;
+}
+
+function gaplineCreateAdvancedSystems(context) {
+  const { scene, renderer, camera, traffic, instances, tunnelInstances, environmentMeshes, lights } = context;
+  // Keep render telemetry across reflection, shadow and post-processing passes.
+  renderer.info.autoReset = false;
+  const enabled = {
+    frustum: true,
+    occlusion: true,
+    batching: true,
+    lod: true,
+    imposters: true,
+    bakedLights: true,
+    pooling: true,
+    procedural: true,
+    quantization: true,
+    trimSheets: true,
+    treeShaking: true,
+    audioSynthesis: true,
+    gpuInstancing: true,
+    volumetric: true,
+  };
+  const stats = {
+    frustumCulled: 0,
+    occluded: 0,
+    lodProxies: 0,
+    imposters: 0,
+    bakedMeshes: 0,
+    pooledActive: 0,
+    pooledReused: 0,
+    poolActivations: 0,
+    trimBatches: 0,
+    volumetricShafts: 0,
+    detailedTraffic: 0,
+    occludedTraffic: 0,
+    instanceMeshes: 0,
+    occluderCount: 0,
+  };
+  const frustum = new Xg(), viewProjection = new ze();
+  const zeroMatrix = new ze().makeScale(0, 0, 0);
+  const transform = new ze(), position = new G(), scale = new G();
+  let frame = 0, occluders = [], occlusionReady = false, bakedSignature = "";
+  const occlusionAnchor = new G();
+
+  function advancedMeshes(includeTunnel = true) {
+    const meshes = [];
+    for (const item of instances || []) {
+      const mesh = item?.mesh || item;
+      if (mesh?.getMatrixAt) meshes.push(mesh);
+    }
+    if (includeTunnel) for (const item of tunnelInstances || []) {
+      for (const entry of item?.meshes || []) {
+        const mesh = entry?.m || entry?.mesh || entry;
+        if (mesh?.getMatrixAt) meshes.push(mesh);
+      }
+    }
+    return meshes;
+  }
+
+  // One instanced proxy mesh and one camera-facing imposter mesh replace many
+  // detailed traffic draw calls at distance. The detailed roots remain untouched
+  // for collisions and for the nearby player vehicle.
+  const proxyGeometry = Nt(1, 1, 1);
+  proxyGeometry.translate(0, .5, 0);
+  const proxyMesh = new Dc(proxyGeometry, je({ color: 0x8894a8, roughness: .82, metalness: .12 }), traffic.length);
+  proxyMesh.name = "Gapline LOD · instanced traffic proxies";
+  proxyMesh.frustumCulled = false;
+  scene.add(proxyMesh);
+  const imposterTexture = Kn(128, 128, (ctx) => {
+    ctx.clearRect(0, 0, 128, 128);
+    ctx.fillStyle = "#a9b5c9";
+    ctx.beginPath();
+    ctx.moveTo(12, 82); ctx.lineTo(22, 55); ctx.lineTo(43, 48);
+    ctx.lineTo(57, 28); ctx.lineTo(88, 28); ctx.lineTo(105, 51);
+    ctx.lineTo(116, 58); ctx.lineTo(116, 82); ctx.lineTo(12, 82); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#26344b";
+    ctx.beginPath(); ctx.moveTo(48, 49); ctx.lineTo(60, 34); ctx.lineTo(84, 34); ctx.lineTo(96, 50); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#111722";
+    for (const x of [30, 98]) { ctx.beginPath(); ctx.arc(x, 83, 10, 0, Math.PI * 2); ctx.fill(); }
+    ctx.fillStyle = "#ffd39a"; ctx.fillRect(108, 59, 8, 5);
+  }, true);
+  const imposterMesh = new Dc(new cA(1, 1), Be({ map: imposterTexture, transparent: true, alphaTest: .06, depthWrite: false, side: tA }), traffic.length);
+  imposterMesh.name = "Gapline billboard imposters · instanced traffic";
+  imposterMesh.frustumCulled = false;
+  scene.add(imposterMesh);
+  for (let i = 0; i < traffic.length; i++) {
+    proxyMesh.setMatrixAt(i, zeroMatrix);
+    imposterMesh.setMatrixAt(i, zeroMatrix);
+    const color = traffic[i].paint?.color?.clone?.() || fe(0x8894a8);
+    proxyMesh.setColorAt(i, color);
+    imposterMesh.setColorAt(i, color);
+  }
+  proxyMesh.instanceMatrix.needsUpdate = true;
+  imposterMesh.instanceMatrix.needsUpdate = true;
+  if (proxyMesh.instanceColor) proxyMesh.instanceColor.needsUpdate = true;
+  if (imposterMesh.instanceColor) imposterMesh.instanceColor.needsUpdate = true;
+
+  // A real object pool is used for short-lived crash debris. Meshes and their
+  // materials are allocated once and reused instead of creating garbage per hit.
+  const pool = [], poolGeometry = Nt(.13, .13, .13);
+  for (let i = 0; i < 32; i++) {
+    const material = Be({ color: i % 3 ? 0xffb13b : 0xff5a4a, transparent: true, opacity: .85, depthWrite: false });
+    const mesh = new LA(poolGeometry, material);
+    mesh.visible = false;
+    mesh.frustumCulled = true;
+    scene.add(mesh);
+    pool.push({ mesh, life: 0, maxLife: 1, velocity: new G() });
+  }
+  let poolCursor = 0;
+  function burst(origin, count = 8) {
+    if (!enabled.pooling) return;
+    for (let i = 0; i < count; i++) {
+      let item = pool.find((candidate) => candidate.life <= 0);
+      if (!item) item = pool[poolCursor++ % pool.length];
+      item.uses = (item.uses || 0) + 1;
+      stats.poolActivations++;
+      if (item.uses > 1) stats.pooledReused++;
+      item.maxLife = item.life = me(.35, .85);
+      item.mesh.visible = true;
+      item.mesh.position.copy(origin);
+      item.mesh.position.x += me(-.35, .35);
+      item.mesh.position.y += me(0, .35);
+      item.mesh.position.z += me(-.35, .35);
+      item.velocity.set(me(-3, 3), me(1, 5), me(-3, 3));
+      item.mesh.scale.setScalar(me(.6, 1.5));
+      item.mesh.material.opacity = .85;
+    }
+  }
+  function updatePool(dt) {
+    stats.pooledActive = 0;
+    for (const item of pool) {
+      if (item.life <= 0) continue;
+      item.life -= dt;
+      if (item.life <= 0) {
+        item.mesh.visible = false;
+        continue;
+      }
+      stats.pooledActive++;
+      item.velocity.y -= 9.8 * dt;
+      item.mesh.position.addScaledVector(item.velocity, dt);
+      if (item.mesh.position.y < .06) {
+        item.mesh.position.y = .06;
+        item.velocity.y = Math.abs(item.velocity.y) * .28;
+      }
+      const life = item.life / item.maxLife;
+      item.mesh.scale.setScalar(Math.max(.04, life));
+      item.mesh.material.opacity = .85 * life;
+    }
+  }
+
+  // Fog-aware volumetric shafts follow the two existing street-lamp lights.
+  // The custom shader attenuates the shaft with the same exponential fog as the
+  // scene, so the effect remains coherent in rain, tunnels and at night.
+  const shafts = (lights || []).map((light) => {
+    const material = new CA({
+      uniforms: {
+        uColor: { value: fe(0xffd6a0) },
+        uFogColor: { value: scene.fog?.color || fe(0x111827) },
+        uOpacity: { value: .13 },
+        uFogDensity: { value: scene.fog?.density || .0017 },
+      },
+      vertexShader: `varying vec3 vLocal; varying float vDepth; void main(){vLocal=position;vec4 mvPosition=modelViewMatrix*vec4(position,1.0);vDepth=-mvPosition.z;gl_Position=projectionMatrix*mvPosition;}`,
+      fragmentShader: `uniform vec3 uColor;uniform vec3 uFogColor;uniform float uOpacity;uniform float uFogDensity;varying vec3 vLocal;varying float vDepth;void main(){float radial=1.0-smoothstep(.15,1.0,length(vLocal.xz)/1.4);float vertical=smoothstep(-2.75,2.75,vLocal.y);float fog=1.0-exp(-uFogDensity*uFogDensity*vDepth*vDepth);float alpha=uOpacity*radial*vertical*(1.0-fog);gl_FragColor=vec4(mix(uColor,uFogColor,fog*.35),alpha);}`,
+      transparent: true,
+      depthWrite: false,
+      blending: Ta,
+      side: tA,
+    });
+    const mesh = new LA(new Zg(1.4, 5.5, 16, 1, true), material);
+    mesh.name = "Gapline volumetric street-light shaft";
+    mesh.visible = false;
+    scene.add(mesh);
+    return { light, mesh, material };
+  });
+
+  // Bake a small procedural light map into environment UV1 channels. This is
+  // done once per material/geometry, not in the render loop.
+  const lightMap = Kn(64, 64, (ctx) => {
+    const image = ctx.createImageData(64, 64);
+    for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) {
+      const warm = Math.max(0, 1 - y / 64), cool = .25 + .75 * (x / 64);
+      const index = (y * 64 + x) * 4;
+      image.data[index] = 150 + warm * 105;
+      image.data[index + 1] = 145 + warm * 75 + cool * 20;
+      image.data[index + 2] = 135 + cool * 70;
+      image.data[index + 3] = 255;
+    }
+    ctx.putImageData(image, 0, 0);
+  }, false);
+  lightMap.channel = 1;
+  const bakedMaterials = new Map();
+  function ensureLightmapUV(geometry) {
+    if (geometry.attributes.uv1) return;
+    const positions = geometry.attributes.position, uv = geometry.attributes.uv;
+    const values = new Float32Array(positions.count * 2);
+    geometry.computeBoundingBox();
+    const box = geometry.boundingBox, size = box.getSize(new G());
+    for (let i = 0; i < positions.count; i++) {
+      if (uv) {
+        values[i * 2] = uv.getX(i);
+        values[i * 2 + 1] = uv.getY(i);
+      } else {
+        values[i * 2] = (positions.getX(i) - box.min.x) / Math.max(.001, size.x);
+        values[i * 2 + 1] = (positions.getY(i) - box.min.y) / Math.max(.001, size.y);
+      }
+    }
+    geometry.setAttribute("uv1", new _e(values, 2));
+  }
+  function bakeEnvironment(config) {
+    const signature = `${environmentMeshes.length}:${enabled.bakedLights && config.level >= 1}`;
+    if (signature === bakedSignature) return;
+    bakedSignature = signature;
+    const bake = enabled.bakedLights && config.level >= 1;
+    stats.bakedMeshes = 0;
+    for (const item of environmentMeshes) {
+      const mesh = item.mesh, original = mesh.material;
+      if (!original || Array.isArray(original) || !original.isMeshStandardMaterial) continue;
+      let material = bakedMaterials.get(original);
+      if (!material) {
+        material = original.clone();
+        bakedMaterials.set(original, material);
+      }
+      mesh.material = material;
+      ensureLightmapUV(mesh.geometry);
+      material.lightMap = bake ? lightMap : original.lightMap || null;
+      material.lightMapIntensity = bake ? .38 : original.lightMapIntensity ?? 1;
+      material.needsUpdate = true;
+      if (bake) stats.bakedMeshes++;
+    }
+  }
+
+  // Pack four generated signs into one texture atlas, remap their UVs, merge
+  // their geometry, and instance the resulting trim-sheet batch along the route.
+  function createTrimSheetBatch() {
+    if (!enabled.trimSheets) return;
+    const { material } = gaplineMakeTrimSheet(), parts = [];
+    const specs = [
+      [2.4, 1.2, .16, -1.5, .65, 0, 0],
+      [1.8, 1.8, .18, 0, .95, 0, 1],
+      [2.1, .7, .16, 1.6, .42, 0, 2],
+      [.7, 2.3, .18, 2.8, 1.2, 0, 3],
+    ];
+    for (let i = 0; i < specs.length; i++) {
+      const [w, h, d, x, y, z, tile] = specs[i];
+      const geometry = Nt(w, h, d);
+      geometry.translate(x, y, z);
+      gaplineTrimUV(geometry, tile);
+      parts.push({ geometry, material, name: `Gapline trim tile ${tile}` });
+    }
+    for (const part of gaplineBatchEnvironmentParts(parts)) {
+      const mesh = be(part.geometry, part.material, 97, [[13, 0]], { shift: 23, zones: [0, 1, 2, 3, 4, 5], vary: 2 });
+      mesh.name = "Gapline trim-sheet · procedural sign batch";
+      environmentMeshes.push({ mesh, level: 1, asset: "trim-sheet" });
+      stats.trimBatches++;
+    }
+  }
+  createTrimSheetBatch();
+
+  function updateOccluders() {
+    if (!enabled.occlusion) return;
+    occluders = [];
+    const local = new Fs(), world = new ze(), instance = new ze(), point = new G(), size = new G();
+    for (const mesh of advancedMeshes(false)) {
+      const geometry = mesh.geometry;
+      if (!geometry?.attributes?.position || !mesh.getMatrixAt) continue;
+      if (!geometry.boundingBox) geometry.computeBoundingBox();
+      local.copy(geometry.boundingBox);
+      local.getSize(size);
+      if (size.y < 7 || Math.max(size.x, size.z) < 4) continue;
+      mesh.updateWorldMatrix(true, false);
+      for (let i = 0; i < mesh.count; i++) {
+        mesh.getMatrixAt(i, instance);
+        const e = instance.elements;
+        if (Math.sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]) < .01) continue;
+        world.multiplyMatrices(mesh.matrixWorld, instance);
+        const box = new Fs();
+        box.makeEmpty();
+        for (const x of [local.min.x, local.max.x]) for (const y of [local.min.y, local.max.y]) for (const z of [local.min.z, local.max.z]) {
+          point.set(x, y, z).applyMatrix4(world);
+          box.expandByPoint(point);
+        }
+        // Keep the cap local to the camera; creation order otherwise leaves
+        // later route positions with only occluders near the origin.
+        if (box.distanceToPoint(camera.position) > 360) continue;
+        occluders.push({ min: box.min.clone(), max: box.max.clone() });
+        if (occluders.length >= 180) break;
+      }
+      if (occluders.length >= 180) break;
+    }
+    occlusionReady = true;
+  }
+
+  function update(dt, config) {
+    frame++;
+    scene.updateMatrixWorld();
+    camera.updateMatrixWorld();
+    viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    frustum.setFromProjectionMatrix(viewProjection, camera.coordinateSystem, camera.reversedDepth);
+    stats.frustumCulled = 0;
+    const allInstances = advancedMeshes(), trafficVisible = traffic.map((car) => car.root.visible);
+    stats.instanceMeshes = allInstances.length;
+    for (const mesh of allInstances) {
+      if (!mesh?.userData) continue;
+      mesh.frustumCulled = enabled.frustum;
+      if (!enabled.frustum) continue;
+      const version = mesh.instanceMatrix?.version || 0;
+      if (mesh.userData.gaplineBoundsVersion !== version || frame % 90 === 0) {
+        gaplineInstanceBounds(mesh);
+        mesh.userData.gaplineBoundsVersion = version;
+      }
+      if (!frustum.intersectsObject(mesh)) stats.frustumCulled++;
+    }
+
+    if (enabled.occlusion) {
+      const occlusionChanged = !occlusionReady || camera.position.distanceToSquared(occlusionAnchor) > 576;
+      if (occlusionChanged || frame % 45 === 0) {
+        updateOccluders();
+        occlusionAnchor.copy(camera.position);
+      }
+      stats.occluderCount = occluders.length;
+      if (occlusionChanged || frame % 3 === 0) {
+        stats.occluded = 0;
+        for (let i = 0; i < traffic.length; i++) {
+          const car = traffic[i];
+          car.gaplineOccluded = false;
+          if (!trafficVisible[i] || car.truck) continue;
+          const distance = car.root.position.distanceTo(camera.position);
+          if (distance < 45 || !occluders.length) continue;
+          position.copy(car.root.position);
+          position.y += .8;
+          for (const box of occluders) if (gaplineSegmentBox(camera.position, position, box)) {
+            car.gaplineOccluded = true;
+            stats.occluded++;
+            break;
+          }
+        }
+      }
+    } else {
+      stats.occluded = 0;
+      stats.occluderCount = 0;
+      for (const car of traffic) car.gaplineOccluded = false;
+    }
+
+    stats.lodProxies = 0;
+    stats.imposters = 0;
+    stats.detailedTraffic = 0;
+    stats.occludedTraffic = 0;
+    const lodDistance = config.level >= 2 ? 105 : 65;
+    const imposterDistance = config.level >= 2 ? 190 : 125;
+    for (let i = 0; i < traffic.length; i++) {
+      const car = traffic[i], baseVisible = trafficVisible[i];
+      const occluded = enabled.occlusion && !!car.gaplineOccluded;
+      const distance = car.root.position.distanceTo(camera.position);
+      let mode = 0;
+      if (baseVisible && !occluded) {
+        if (enabled.imposters && distance > imposterDistance) mode = 2;
+        else if (enabled.lod && distance > lodDistance) mode = 1;
+      }
+      car.root.visible = baseVisible && !occluded && mode === 0;
+      if (occluded && baseVisible) stats.occludedTraffic++;
+      if (car.root.visible) stats.detailedTraffic++;
+      if (mode === 1) {
+        stats.lodProxies++;
+        transform.copy(car.root.matrixWorld);
+        scale.set(car.truck ? 2.6 : 1.9, car.truck ? 1.8 : 1.1, car.truck ? 7 : 4.4);
+        transform.scale(scale);
+        proxyMesh.setMatrixAt(i, transform);
+        imposterMesh.setMatrixAt(i, zeroMatrix);
+      } else if (mode === 2) {
+        stats.imposters++;
+        position.copy(car.root.position);
+        position.y += car.truck ? 1.7 : 1.05;
+        scale.set(car.truck ? 3.8 : 2.8, car.truck ? 2.8 : 1.8, 1);
+        transform.compose(position, camera.quaternion, scale);
+        imposterMesh.setMatrixAt(i, transform);
+        proxyMesh.setMatrixAt(i, zeroMatrix);
+      } else {
+        proxyMesh.setMatrixAt(i, zeroMatrix);
+        imposterMesh.setMatrixAt(i, zeroMatrix);
+      }
+    }
+    proxyMesh.instanceMatrix.needsUpdate = true;
+    imposterMesh.instanceMatrix.needsUpdate = true;
+    proxyMesh.visible = enabled.lod || enabled.imposters;
+    imposterMesh.visible = enabled.imposters;
+
+    bakeEnvironment(config);
+    updatePool(dt);
+    stats.volumetricShafts = 0;
+    for (const shaft of shafts) {
+      const active = enabled.volumetric && config.level >= 1 && shaft.light.visible && mA === 2;
+      shaft.mesh.visible = active;
+      if (!active) continue;
+      stats.volumetricShafts++;
+      shaft.mesh.position.set(shaft.light.position.x, 2.2, shaft.light.position.z);
+      shaft.material.uniforms.uOpacity.value = .11 + .035 * Math.sin(frame * .025);
+      shaft.material.uniforms.uFogDensity.value = scene.fog?.density || .0017;
+      shaft.material.uniforms.uFogColor.value = scene.fog?.color || shaft.material.uniforms.uFogColor.value;
+    }
+  }
+
+  function apply(config) {
+    // Optional resources are pruned at low quality; manual MAX never auto-downgrades.
+    proxyMesh.visible = enabled.lod || enabled.imposters;
+    imposterMesh.visible = enabled.imposters;
+    if (config.level === 0) for (const shaft of shafts) shaft.mesh.visible = false;
+    bakedSignature = "";
+    bakeEnvironment(config);
+  }
+
+  function status() {
+    return {
+      enabled: Object.values(enabled).filter(Boolean).length,
+      total: Object.keys(enabled).length,
+      features: { ...enabled },
+      ...stats,
+      frame,
+      renderFrame: renderer.info.render.frame,
+      drawCalls: renderer.info.render.calls,
+      triangles: renderer.info.render.triangles,
+      pooledObjects: pool.length,
+      batchBatches: gaplineDrawBatchStats.batches,
+      batchSourceParts: gaplineDrawBatchStats.sourceParts,
+      batchMergedParts: gaplineDrawBatchStats.mergedParts,
+      quantizedGeometries: gaplineDrawBatchStats.quantized,
+      proceduralSeed: GAP_MAP.seed,
+      routeGeneration: GAP_MAP.generation,
+      audioSynthesis: typeof O_ === "function",
+      audioActive: !!Ee,
+      audioContext: Ee?.ctx?.state || "not-started",
+      audioVoices: Ee ? ["engineTone", "wind", "road", "rumble", "suspension", "exhaust", "squeal", "rain", "pad1", "pad2"].filter((name) => !!Ee[name]).length : 0,
+    };
+  }
+
+  function inspect() {
+    return {
+      traffic: traffic.map((car, index) => ({
+        index,
+        visible: car.root.visible,
+        occluded: !!car.gaplineOccluded,
+        position: car.root.position.toArray(),
+        distance: car.root.position.distanceTo(camera.position),
+      })),
+      instances: advancedMeshes().map((mesh, index) => ({
+        index,
+        name: mesh.name || "",
+        count: mesh.count,
+        visible: mesh.visible,
+        frustumCulled: mesh.frustumCulled,
+        bounds: mesh.boundingSphere ? { center: mesh.boundingSphere.center.toArray(), radius: mesh.boundingSphere.radius } : null,
+      })),
+      occluders: occluders.map((box) => ({ min: box.min.toArray(), max: box.max.toArray() })),
+      pool: pool.map((item) => ({ active: item.life > 0, visible: item.mesh.visible, position: item.mesh.position.toArray() })),
+      shafts: shafts.map((shaft) => ({ visible: shaft.mesh.visible, fogDensity: shaft.material.uniforms.uFogDensity.value })),
+      trim: environmentMeshes.filter((item) => item.asset === "trim-sheet").map((item) => ({ visible: item.mesh.visible, vertices: item.mesh.geometry.attributes.position.count })),
+      baked: environmentMeshes.map((item) => {
+        const material = Array.isArray(item.mesh.material) ? item.mesh.material[0] : item.mesh.material;
+        return { asset: item.asset, visible: item.mesh.visible, lightMap: !!material?.lightMap, uv1: !!item.mesh.geometry.attributes.uv1 };
+      }),
+    };
+  }
+
+  return { update, apply, burst, status, enabled, inspect };
+}
+
+function eI(){const s=k=>document.getElementById(k),t=(k,Bt)=>{const jt=s(k);jt.textContent!==String(Bt)&&(jt.textContent=Bt)},e=k=>"$"+Math.floor(k).toLocaleString();s("stage").appendChild(Nn.domElement);const A=new tD(96),a=new ZT(.5,500,A);Bn.add(a);const r=t_(A.texture),l=new bn;r.root.add(l),l.add(ln);const u=e_(r.root),h=Z_(r.root),f=$z(24),p=tI(),d=L_();let m=Cf(),v="menu",w=1,T=!0,E=0,M=0,C=1,x=0,y=60,U=0,R=0,z=0,L=0,S=0,b=0,Q=0,H=0,$=0,J=qe.cash,At=0;gaplineEnsureModel(r,qe.car);const N={p:Dn(0,0,0),v:Dn(0,0,0)},X={car:d,spec:m,nitro:y,inside:!0,tunnel:!1,tunnelMix:0,wet:!1,boosting:!1,passing:0,horn:!1,tod:2};function K(k,Bt="#fff"){const jt=s("pop");jt.textContent=k,jt.style.color=Bt,b=1.4}function Pt(){t("mode",`STANDARD · ${T?"AUTO":"MANUAL"} · ${fi?"WET":"DRY"}`),document.body.classList.toggle("manual",!T)}function vt(k,Bt,jt){let le=!1;for(let Me=0;Me<30&&!le;Me++)k.lane=Math.random()*4|0,k.s=d.s+me(Bt,jt),le=!f.some(xe=>xe!==k&&xe.s!==void 0&&Math.abs(xe.d-kr[k.lane])<2.5&&Math.abs(xe.s-k.s)<26);le||(k.s=d.s+Cs+me(0,90)),k.d=kr[k.lane],k.v0=(k.truck?19:19+k.lane*2.6)+me(-1.5,2),Object.assign(k,{v:k.v0,acc:0,lat:0,kick:0,spin:0,signal:0,wait:0,think:me(2,9),brakeT:0,angle:0})}function F(k,Bt){const jt=(le,Me,xe)=>{if(Math.abs(Me-kr[Bt])>2.4)return!0;const wn=le-k.s;return wn>0?wn>14+Math.max(0,k.v-xe)*2:-wn>11+Math.max(0,xe-k.v)*2.2};return jt(d.s,d.d,d.u)&&f.every(le=>le===k||jt(le.s,le.d,le.v)&&!(le.lane===Bt&&Math.abs(le.s-k.s)<20))}function nt(k,Bt){let jt=1e4,le=k.v0;const Me=(ue,Ce,Gn,vi,$i)=>{if(ue<=k.s||Math.abs(Ce-k.d)>2.2&&$i!==k.lane)return;const Mi=ue-k.s-(vi+k.len)/2;Mi<jt&&(jt=Mi,le=Gn)};for(const ue of f)ue!==k&&Me(ue.s,ue.d,ue.v,ue.len,ue.lane);Me(d.s,d.d,d.u,4.5,-1);const xe=2.5+k.v*1.1+k.v*(k.v-le)/6;k.acc=ge(2*(1-(k.v/k.v0)**4-(Math.max(0,xe)/Math.max(jt,1))**2),-8.5,2);const wn=k.s-d.s;if(!k.brakeT&&v==="play"&&!k.truck&&wn>35&&wn<90&&Math.random()<Bt*.012&&(k.brakeT=1.2),k.brakeT&&(k.brakeT=Math.max(0,k.brakeT-Bt),k.v>10&&(k.acc=Math.min(k.acc,-6))),k.v=Math.max(0,k.v+k.acc*Bt),k.truck?k.v=Math.min(k.v,22):H%120>85&&(k.v=Math.min(k.v,k.v0*.75)),k.s+=k.v*Bt,k.think-=Bt,k.wait>0)k.wait-=Bt,k.wait<=0&&(F(k,k.next)?k.lane=k.next:k.signal=0);else if(k.think<=0&&Math.abs(k.d-kr[k.lane])<.1&&(k.signal=0,k.think=me(3,10),jt<45||Math.random()<.2)){const ue=k.lane+(k.lane===0?1:k.lane===3||Math.random()<.5?-1:1);F(k,ue)&&(k.next=ue,k.wait=1.2,k.signal=Math.sign(ue-k.lane))}const Ct=kr[k.lane]-k.d;k.lat=In(k.lat,ge(Ct*1.3,-1.6,1.6),4,Bt),k.kick=In(k.kick,0,2.2,Bt),k.spin=In(k.spin,0,1.6,Bt),k.d=ge(k.d+(k.lat+k.kick)*Bt,-7.4,7.4),k.wait<=0&&Math.abs(Ct)<.15&&(k.signal=0)}function pt(){m=X.spec=Cf(),wy(d,22),M=0,C=1,x=0,y=60,U=0,R=0,z=0,L=0,S=0,f.forEach(k=>{k.s=void 0,k.d=99}),f.forEach(k=>vt(k,40,Cs)),b_()}const Lt=()=>[d.u*Math.cos(d.psi)-d.v*Math.sin(d.psi),d.u*Math.sin(d.psi)+d.v*Math.cos(d.psi)];function Yt(k,Bt){d.u=k*Math.cos(d.psi)+Bt*Math.sin(d.psi),d.v=-k*Math.sin(d.psi)+Bt*Math.cos(d.psi)}const at=()=>Math.max(0,d.s-R)/1609,ht=()=>1.5*(1+Math.min(5,at())*.25)*(mA===2?1.25:1)*(fi?1.25:1);function Gt(k=1){
  const combo=C,Bt=Math.floor(M*k);
  if(Bt<100){k===1&&K("NOTHING TO BANK YET");return 0}
  M=0,C=1,qe.cash+=Bt,qe.best=Math.max(qe.best,Bt),rT(),gaplineReward("bank",3,combo);
  return Bt
 }
-function Ht(k,Bt,jt){$n.pad?.vibrationActuator?.playEffect?.("dual-rumble",{duration:jt,strongMagnitude:ge(k,0,1),weakMagnitude:ge(Bt,0,1)}).catch(()=>{})}function Kt(k,Bt,jt){if(k<.6||S>0||v!=="play")return;S=.35;const le=Math.min(3,.25+k*.15);N.v.add(Dn(-Bt*le,le*.5,jt*le*1.2)),pi(800,Math.min(.9,.2+k/18),.45),pi(3200,Math.min(.4,k/40),.7,"highpass"),bf([173,291,437],"triangle",Math.min(.15,k/60),.35);for(let ue=0;ue<12+k*5;ue++)C0.emit(ei(-d.s)+d.d+Bt,me(.3,.8),-d.s-jt*2+me(-1,1),me(-3,3),me(0,4),-d.u*me(.5,.95),me(.2,.7),7,3,.5);if(Ht(k/12,.6,260),$n.active==="touch"&&navigator.vibrate?.(Math.min(220,40+k*14)),y_(Math.sign(Bt)),k>3&&C_(Math.min(10,k)),k<1.6)return;d.r+=(Math.sign(Bt)||1)*Math.min(1.2,k*.07);const Me=Math.floor(M),xe=ht(),wn=Me>=100?Gt(xe):0;M=0,C=1,z=0,L=0,R=d.s,U=0;const Ct=s("crash");Ct.innerHTML=`CRASH<small>${wn?`BANKED ${e(wn)} with ×${xe.toFixed(2)} bonus`:"Run reset"} · R to recover</small>`,Ct.hidden=!0,Ct.offsetWidth,Ct.hidden=!1,clearTimeout(Ct.t),Ct.t=setTimeout(()=>Ct.hidden=!0,2400),bf([110,73],"sawtooth",.18,1.1),pi(140,.9,.9)}const Te=[{text:"Pass 5 cars within 1 m",n:5,pay:4e3,test:k=>k<1},{text:"Pass 10 cars at 100+ mph",n:10,pay:7e3,test:k=>k<1.8&&d.u>44.7},{text:"Pass 3 trucks closely",n:3,pay:8e3,test:(k,Bt)=>Bt.truck&&k<1.5},{text:"Pass 8 cars at night or in rain",n:8,pay:1e4,test:k=>k<1.8&&(fi||mA===2)}];let We=0,j=0,xt=!1;function Tt(k){S-=k,H+=k,U+=k;const Bt=PT(_n);Bt.boost=Bt.boost&&y>0&&!Bt.brake,Bt.boost&&(y=Math.max(0,y-20*(1-.12*m.turbo)*k),Bt.throttle=1);const jt=Bt.analog?18:Bt.steer?Math.sign(Bt.steer)!==Math.sign(d.steer)?8:5:8;d.steer=In(d.steer,Bt.steer,jt*m.steer,k),d.throttle=In(d.throttle,Bt.throttle,14,k),d.brake=In(d.brake,Bt.brake,14,k),X.boosting=Bt.boost,X.horn=Bt.horn||E>0,E-=k,T&&R_(d,m,k)&&x0(d,m);const le=Math.ceil(k*500),Me={wet:fi};for(let Ct=0;Ct<le;Ct++)U_(d,m,k/le,Bt,Me);if(Math.abs(d.d)>Dp-.95){const Ct=Math.sign(d.d);let[ue,Ce]=Lt();d.d=Ct*(Dp-.95),Ce*Ct>0&&(Kt(Ce*Ct,Ct*.95,0),ue*=1-Math.min(.12,Ce*Ct*.012),Ce=-Ce*.2,Yt(ue,Ce)),C0.emit(ei(-d.s)+Ct*8.5,.4,-d.s,-Ct*me(0,2),me(0,2),-d.u*.8,.25,6,2.5,.3)}const xe=Math.abs(d.u)*2.237;$=0;for(const Ct of f){const ue=Ct.s-d.s+d.u*k;nt(Ct,k);const Ce=Ct.s-d.s,Gn=Ct.d-d.d;Math.abs(Ce)<14&&Math.abs(Gn)<5.5&&($=Math.max($,(1-Math.abs(Ce)/14)*(1-Math.abs(Gn)/7)*ge(Math.abs(d.u-Ct.v)/30,0,1)*(Ct.truck?1.5:1)));const vi=(Ct.len+4.5)/2-Math.abs(Ce)+Math.abs(Math.sin(d.psi))*.4,$i=Ct.halfW+.95-Math.abs(Gn)+Math.abs(Math.sin(d.psi))*1.1;if(vi>0&&$i>0){let[Mi,ts]=Lt();const sA=Math.sign(Gn)||1,I=Math.sign(Ce)||1,q=Ct.mass,lt=1/m.m+1/q;if($i<vi){const rt=(ts-Ct.lat-Ct.kick)*sA;if(d.d-=sA*$i,rt>0){const Z=1.2*rt/lt;ts-=sA*Z/m.m,Ct.kick+=sA*Z/q,Ct.spin-=sA*I*rt*.03,d.r-=sA*I*rt*.05,Yt(Mi,ts),Kt(rt+1,sA*.95,0)}}else{const rt=(Mi-Ct.v)*I;if(d.s-=I*vi,rt>0){const Z=1.2*rt/lt;Mi-=I*Z/m.m,Ct.v=Math.max(0,Ct.v+I*Z/q),d.r+=sA*rt*.02*I,Ct.spin+=sA*rt*.012,Yt(Mi,ts),Kt(rt,sA*.5,I)}}}ue>0&&ue<15&&Ce<=0&&d.u-Ct.v>3&&S<=0&&mt(Ct,Math.abs(Gn)-Ct.halfW-.97,xe),Ce<-wa?vt(Ct,200,Cs):Ce>Cs+100&&vt(Ct,-65,-40),E0(Ct,Ct.acc<-1.2,Ct.signal)}if(xe>=60?(x=0,M+=(xe-60)*.4*C*k):(x+=k)>1.5&&(C=Math.max(1,C-4*k)),Math.abs(d.v)>4&&d.u>12&&(M+=Math.abs(d.v)*k*15),d.u>3)for(let Ct=2;Ct<4;Ct++)(d.w[Ct].spin>1.5||fi&&d.u>15)&&MT.emit(ei(-d.s)+d.d+(Ct===2?-.8:.8),.2,-d.s+1.4,me(-.6,.6),me(.2,1),-d.u*.6,me(.3,.8),.5,.52,.55);j-=k,Q=Math.max(0,Q-k);const wn=We>.7&&d.throttle<.55&&d.rpm>m.redline*.6;if(j<=0&&wn){j=.5,Q=.16;for(let Ct=0;Ct<2+m.levels.exhaust;Ct++)setTimeout(()=>{v==="play"&&(pi(me(150,420),.16+.1*m.levels.exhaust,.09),pi(1700,.1,.05,"bandpass"))},Ct*me(55,95));d.boost>.45&&(m.engine==="turbo"||m.turbo)&&Ey()}Bt.boost&&!xt&&pi(900,.4,.5,"bandpass"),xt=Bt.boost,We=d.throttle,d.slip>1.1||Math.abs(d.d)>Dp-1.1?Ht(0,ge((d.slip-1)*.4,.05,.6),60):d.bump>.9&&d.u>20&&Ht(.08,.1,40)}function mt(k,Bt,jt){
+function Ht(k,Bt,jt){$n.pad?.vibrationActuator?.playEffect?.("dual-rumble",{duration:jt,strongMagnitude:ge(k,0,1),weakMagnitude:ge(Bt,0,1)}).catch(()=>{})}function Kt(k,Bt,jt){if(k<.6||S>0||v!=="play")return;S=.35;const le=Math.min(3,.25+k*.15);N.v.add(Dn(-Bt*le,le*.5,jt*le*1.2)),pi(800,Math.min(.9,.2+k/18),.45),pi(3200,Math.min(.4,k/40),.7,"highpass"),bf([173,291,437],"triangle",Math.min(.15,k/60),.35);gaplineAdvanced?.burst(Dn(ei(-d.s)+d.d+Bt,.5,-d.s-jt*2),Math.min(14,5+Math.floor(k)));for(let ue=0;ue<12+k*5;ue++)C0.emit(ei(-d.s)+d.d+Bt,me(.3,.8),-d.s-jt*2+me(-1,1),me(-3,3),me(0,4),-d.u*me(.5,.95),me(.2,.7),7,3,.5);if(Ht(k/12,.6,260),$n.active==="touch"&&navigator.vibrate?.(Math.min(220,40+k*14)),y_(Math.sign(Bt)),k<1.6)return;d.r+=(Math.sign(Bt)||1)*Math.min(1.2,k*.07);const Me=Math.floor(M),xe=ht(),wn=Me>=100?Gt(xe):0;M=0,C=1,z=0,L=0,R=d.s,U=0;const Ct=s("crash");Ct.innerHTML=`CRASH<small>${wn?`BANKED ${e(wn)} with ×${xe.toFixed(2)} bonus`:"Run reset"} · R to recover</small>`,Ct.hidden=!0,Ct.offsetWidth,Ct.hidden=!1,clearTimeout(Ct.t),Ct.t=setTimeout(()=>Ct.hidden=!0,2400),bf([110,73],"sawtooth",.18,1.1),pi(140,.9,.9)}const Te=[{text:"Pass 5 cars within 1 m",n:5,pay:4e3,test:k=>k<1},{text:"Pass 10 cars at 100+ mph",n:10,pay:7e3,test:k=>k<1.8&&d.u>44.7},{text:"Pass 3 trucks closely",n:3,pay:8e3,test:(k,Bt)=>Bt.truck&&k<1.5},{text:"Pass 8 cars at night or in rain",n:8,pay:1e4,test:k=>k<1.8&&(fi||mA===2)}];let We=0,j=0,xt=!1;function Tt(k){S-=k,H+=k,U+=k;const Bt=PT(_n);Bt.boost=Bt.boost&&y>0&&!Bt.brake,Bt.boost&&(y=Math.max(0,y-20*(1-.12*m.turbo)*k),Bt.throttle=1);const jt=Bt.analog?18:Bt.steer?Math.sign(Bt.steer)!==Math.sign(d.steer)?8:5:8;d.steer=In(d.steer,Bt.steer,jt*m.steer,k),d.throttle=In(d.throttle,Bt.throttle,14,k),d.brake=In(d.brake,Bt.brake,14,k),X.boosting=Bt.boost,X.horn=Bt.horn||E>0,E-=k,T&&R_(d,m,k)&&x0(d,m);const le=Math.ceil(k*500),Me={wet:fi};for(let Ct=0;Ct<le;Ct++)U_(d,m,k/le,Bt,Me);if(Math.abs(d.d)>Dp-.95){const Ct=Math.sign(d.d);let[ue,Ce]=Lt();d.d=Ct*(Dp-.95),Ce*Ct>0&&(Kt(Ce*Ct,Ct*.95,0),ue*=1-Math.min(.12,Ce*Ct*.012),Ce=-Ce*.2,Yt(ue,Ce)),C0.emit(ei(-d.s)+Ct*8.5,.4,-d.s,-Ct*me(0,2),me(0,2),-d.u*.8,.25,6,2.5,.3)}const xe=Math.abs(d.u)*2.237;$=0;for(const Ct of f){const ue=Ct.s-d.s+d.u*k;nt(Ct,k);const Ce=Ct.s-d.s,Gn=Ct.d-d.d;Math.abs(Ce)<14&&Math.abs(Gn)<5.5&&($=Math.max($,(1-Math.abs(Ce)/14)*(1-Math.abs(Gn)/7)*ge(Math.abs(d.u-Ct.v)/30,0,1)*(Ct.truck?1.5:1)));const vi=(Ct.len+4.5)/2-Math.abs(Ce)+Math.abs(Math.sin(d.psi))*.4,$i=Ct.halfW+.95-Math.abs(Gn)+Math.abs(Math.sin(d.psi))*1.1;if(vi>0&&$i>0){let[Mi,ts]=Lt();const sA=Math.sign(Gn)||1,I=Math.sign(Ce)||1,q=Ct.mass,lt=1/m.m+1/q;if($i<vi){const rt=(ts-Ct.lat-Ct.kick)*sA;if(d.d-=sA*$i,rt>0){const Z=1.2*rt/lt;ts-=sA*Z/m.m,Ct.kick+=sA*Z/q,Ct.spin-=sA*I*rt*.03,d.r-=sA*I*rt*.05,Yt(Mi,ts),Kt(rt+1,sA*.95,0)}}else{const rt=(Mi-Ct.v)*I;if(d.s-=I*vi,rt>0){const Z=1.2*rt/lt;Mi-=I*Z/m.m,Ct.v=Math.max(0,Ct.v+I*Z/q),d.r+=sA*rt*.02*I,Ct.spin+=sA*rt*.012,Yt(Mi,ts),Kt(rt,sA*.5,I)}}}ue>0&&ue<15&&Ce<=0&&d.u-Ct.v>3&&S<=0&&mt(Ct,Math.abs(Gn)-Ct.halfW-.97,xe),Ce<-wa?vt(Ct,200,Cs):Ce>Cs+100&&vt(Ct,-65,-40),E0(Ct,Ct.acc<-1.2,Ct.signal)}if(xe>=60?(x=0,M+=(xe-60)*.4*C*k):(x+=k)>1.5&&(C=Math.max(1,C-4*k)),Math.abs(d.v)>4&&d.u>12&&(M+=Math.abs(d.v)*k*15),d.u>3)for(let Ct=2;Ct<4;Ct++)(d.w[Ct].spin>1.5||fi&&d.u>15)&&MT.emit(ei(-d.s)+d.d+(Ct===2?-.8:.8),.2,-d.s+1.4,me(-.6,.6),me(.2,1),-d.u*.6,me(.3,.8),.5,.52,.55);j-=k,Q=Math.max(0,Q-k);const wn=We>.7&&d.throttle<.55&&d.rpm>m.redline*.6;if(j<=0&&wn){j=.5,Q=.16;for(let Ct=0;Ct<2+m.levels.exhaust;Ct++)setTimeout(()=>{v==="play"&&(pi(me(150,420),.16+.1*m.levels.exhaust,.09),pi(1700,.1,.05,"bandpass"))},Ct*me(55,95));d.boost>.45&&(m.engine==="turbo"||m.turbo)&&Ey()}Bt.boost&&!xt&&pi(900,.4,.5,"bandpass"),xt=Bt.boost,We=d.throttle,d.slip>1.1||Math.abs(d.d)>Dp-1.1?Ht(0,ge((d.slip-1)*.4,.05,.6),60):d.bump>.9&&d.u>20&&Ht(.08,.1,40)}function mt(k,Bt,jt){
  if(Bt<=0)return;
  const le=Bt<.4?["INSANE!",500,3,"#ff2ec4"]:Bt<1?["CLOSE CALL",250,2,"#ffb13b"]:Bt<1.8?["NEAR MISS",100,1,"#38e8ff"]:null;
  if(le){
@@ -5106,7 +5856,7 @@ function Mt(){const k=w===0,Bt=r.bodies[qe.car];ln.visible=w===1;const jt=qe.car
   }else if(w===0){
     const wn=Jn.aspect<1,Ct=Bt+6.4+jt*.5+gaplineCameraSpeed*.35;
     Jn.position.set(ei(Ct)+St-Math.sin(gt)*4+N.p.x+Me()+Math.sin(gaplineCameraTime*1.7)*.015*jt,(wn?3.6:2.15)+N.p.y+Me(),Ct+N.p.z),
-    Jn.lookAt(ei(Bt-9)+St+gaplineCameraYaw*3,.9+gaplineCameraPitch*2,Bt-9),xe=(wn?76:56)+jt*14+gaplineCameraSpeed*2
+    Jn.lookAt(ei(Bt-9)+St+gaplineCameraYaw*3,.9+gaplineCameraPitch*2,Bt-9),xe=(wn?70:50)+jt*14+gaplineCameraSpeed*2
   }else{
     r.root.updateMatrixWorld(),Jn.position.copy(r.root.localToWorld(Dn(N.p.x,.95+N.p.y+Me(),-1.3-gaplineCameraSpeed*.08))),
     Jn.rotation.set(-.03+d.pitch+gaplineCameraPitch,Hl(Bt)-d.psi+gaplineCameraYaw*.35,d.roll*.6+gaplineCameraRoll,"YXZ"),xe=70+jt*10+gaplineCameraSpeed*3+(Jn.aspect<1?16:0)
@@ -5126,8 +5876,8 @@ try{const saved=localStorage.getItem(GAPLINE_GRAPHICS_KEY);if(saved&&(saved==="a
 function gaplineGraphicsCurrent(){if(gaplineGraphicsChoice==="auto"){const name=gaplineAutoLevel>=2?"high":gaplineAutoLevel===1?"medium":"low";return{...gaplineGraphicsPresets[name],level:gaplineAutoLevel,pixelRatio:gaplineAutoRatio,auto:true}}return{...gaplineGraphicsPresets[gaplineGraphicsChoice],auto:false}}
 function gaplineApplyEnvironmentVisibility(level=gaplineGraphicsRuntime?.environment??2){for(const item of gaplineEnvironmentMeshes)item.mesh.visible=level>=item.level}
 function gaplineShowMenuTab(tab){const drive=tab!=="settings";s("menu-drive").hidden=!drive;s("menu-settings").hidden=drive;for(const k of document.querySelectorAll("[data-menu-tab]")){const on=k.dataset.menuTab===tab;k.classList.toggle("on",on),k.setAttribute("aria-selected",String(on))}}
-function gaplineSyncGraphicsUI(){const config=gaplineGraphicsCurrent(),manual=gaplineGraphicsChoice!=="auto";for(const k of document.querySelectorAll("[data-graphics]")){const on=k.dataset.graphics===gaplineGraphicsChoice;k.classList.toggle("on",on),k.setAttribute("aria-pressed",String(on))}t("graphics-status",`${config.label} · ${manual?"MANUAL":"AUTO"}${gaplineGraphicsChoice==="max"?" · NO AUTO-DOWNGRADE":""}${!manual?(gaplineAutoLevel<(et?1:2)||gaplineAutoRatio<Math.min(devicePixelRatio,et?1:1.25)?" · REDUCED":""):""}`);const descriptions={auto:"Device-aware starting point. Frame-time changes only apply in AUTO.",low:"Performance first: reduced resolution, no post-processing or dynamic reflections.",medium:"Balanced: FXAA, reflections and street lamps.",high:"Detailed: MSAA, higher-resolution shadows and outdoor props.",max:"Full device pixel ratio, 8× MSAA and the most frequent reflections. Never automatically reduced."};t("graphics-description",descriptions[gaplineGraphicsChoice]);document.documentElement.dataset.graphicsPreset=gaplineGraphicsChoice}
-function gaplineApplyGraphics(){const config=gaplineGraphicsCurrent();gaplineGraphicsRuntime=config,ct=config.level,ut=config.pixelRatio,Nn.shadowMap.enabled=config.shadows;if(config.shadows&&zi.shadow.mapSize.x!==config.shadowSize){zi.shadow.mapSize.set(config.shadowSize,config.shadowSize),zi.shadow.map?.dispose(),zi.shadow.map=null}Nn.shadowMap.needsUpdate=true;tT(config.reflections),gaplineApplyEnvironmentVisibility(config.environment),$t(),gaplineSyncGraphicsUI()}
+function gaplineSyncGraphicsUI(){const config=gaplineGraphicsCurrent(),manual=gaplineGraphicsChoice!=="auto";for(const k of document.querySelectorAll("[data-graphics]")){const on=k.dataset.graphics===gaplineGraphicsChoice;k.classList.toggle("on",on),k.setAttribute("aria-pressed",String(on))}t("graphics-status",`${config.label} · ${manual?"MANUAL":"AUTO"}${gaplineGraphicsChoice==="max"?" · NO AUTO-DOWNGRADE":""}${!manual?(gaplineAutoLevel<(et?1:2)||gaplineAutoRatio<Math.min(devicePixelRatio,et?1:1.25)?" · REDUCED":""):""}`);const descriptions={auto:"Device-aware starting point. Frame-time changes only apply in AUTO.",low:"Performance first: reduced resolution, no post-processing or dynamic reflections.",medium:"Balanced: FXAA, reflections and street lamps.",high:"Detailed: MSAA, higher-resolution shadows and outdoor props.",max:"Full device pixel ratio, 8× MSAA and the most frequent reflections. Never automatically reduced."};t("graphics-description",descriptions[gaplineGraphicsChoice]);const systems=gaplineAdvanced?.status();if(systems)t("systems-status",`${systems.enabled}/${systems.total} systems · ${systems.drawCalls} draw calls · ${systems.lodProxies} LOD · ${systems.imposters} imposters`);document.documentElement.dataset.graphicsPreset=gaplineGraphicsChoice}
+function gaplineApplyGraphics(){const config=gaplineGraphicsCurrent();gaplineGraphicsRuntime=config,ct=config.level,ut=config.pixelRatio,Nn.shadowMap.enabled=config.shadows;if(config.shadows&&zi.shadow.mapSize.x!==config.shadowSize){zi.shadow.mapSize.set(config.shadowSize,config.shadowSize),zi.shadow.map?.dispose(),zi.shadow.map=null}Nn.shadowMap.needsUpdate=true;tT(config.reflections),gaplineApplyEnvironmentVisibility(config.environment),gaplineAdvanced?.apply(config),$t(),gaplineSyncGraphicsUI()}
 function gaplineSetGraphics(choice){if(choice!=="auto"&&!gaplineGraphicsPresets[choice])return;gaplineGraphicsChoice=choice;try{localStorage.setItem(GAPLINE_GRAPHICS_KEY,choice)}catch{}if(choice==="auto"){gaplineAutoLevel=et?1:2;gaplineAutoRatio=Math.min(devicePixelRatio,et?1:1.25)}ee=16,Qt=0;gaplineApplyGraphics(),K(`GRAPHICS: ${gaplineGraphicsPresets[choice]?.label||"AUTO"}${choice==="max"?" · LOCKED":""}`)}
 function $t(){const k=innerWidth,Bt=innerHeight,config=gaplineGraphicsRuntime||gaplineGraphicsCurrent();Nn.setPixelRatio(ut),Nn.setSize(k,Bt),p.resize(k,Bt,ut,config.msaaSamples,config.fxaa),tz(k*ut,Bt*ut),Jn.aspect=k/Bt,Jn.updateProjectionMatrix()}addEventListener("resize",$t);
 function ne(k){if(v!=="play"||k>.2)return;if(gaplineGraphicsChoice!=="auto"){ee=16,Qt=0;return}ee=gA(ee,k*1e3,.05),Qt=ee>24?Qt+k:0;if(Qt<3)return;Qt=0;if(gaplineAutoRatio>.75)gaplineAutoRatio=Math.max(.75,gaplineAutoRatio-.2);else if(gaplineAutoLevel>0){gaplineAutoLevel--,K(gaplineAutoLevel?"GRAPHICS: SMOOTHER MODE":"GRAPHICS: PERFORMANCE MODE")}else return;gaplineApplyGraphics()}
@@ -5146,7 +5896,7 @@ function gaplineEnvironmentParts(scene,predicate,rotationY=0){
 function gaplineAddEnvironmentModel(asset,{predicate=()=>true,rotationY=0,spacing,offsets,level,shift=0,shadows=true,vary=0}={}){
  gaplineEnvironmentStatus.pending++;
  return gaplineEnvironmentScene(asset).then(scene=>{
-  const parts=gaplineEnvironmentParts(scene,predicate,rotationY);
+  const parts=gaplineBatchEnvironmentParts(gaplineEnvironmentParts(scene,predicate,rotationY));
   for(const part of parts){const material=Array.isArray(part.material)?part.material[0]:part.material;if(material?.name?.toLowerCase().includes("bulb")){material.emissive?.set(0xffd6a0),material.emissiveIntensity=2.2,material.needsUpdate=true}const mesh=be(part.geometry,material,spacing,offsets,{shift,shadows:shadows&&!material?.transparent,zones:null,vary});gaplineEnvironmentMeshes.push({mesh,level,asset})}
   if(!gaplineEnvironmentStatus.loaded.includes(asset))gaplineEnvironmentStatus.loaded.push(asset);gaplineApplyEnvironmentVisibility()
  }).catch(error=>{gaplineEnvironmentStatus.failed.push(asset);console.warn(`Gapline environment asset unavailable; keeping procedural scenery`,asset,error)}).finally(()=>{gaplineEnvironmentStatus.pending--,gaplineEnvironmentStatus.status=gaplineEnvironmentStatus.pending?"loading":gaplineEnvironmentStatus.failed.length?"fallback":"ready"})
@@ -5157,20 +5907,18 @@ gaplineAddEnvironmentModel("modular_street_seating",{predicate:node=>!/connector
 gaplineAddEnvironmentModel("metal_trash_can",{predicate:node=>!/rust/i.test(`${node.name} ${node.parent?.name||""}`),spacing:41,offsets:[[-8.9,.8],[8.9,.8]],level:2,shift:17,shadows:true,vary:1});
 const gaplineEnvironmentLights=[new Bc(0xffd6a0,0,18,2),new Bc(0xffd6a0,0,18,2)];for(const light of gaplineEnvironmentLights)Bn.add(light),light.visible=false;
 function gaplineUpdateEnvironmentLights(s){const active=(gaplineGraphicsRuntime?.environment||0)>=1&&gaplineEnvironmentStatus.loaded.includes("street_lamp_01")&&mA===2&&gaplineTunnelAmount(s)<.65,base=Math.round(s/28)*28;gaplineEnvironmentLights.forEach((light,i)=>{const r=base+i*28,l=-r,side=i?1:-1;light.position.set(ei(l)+side*8.9,4.15,l),light.visible=active,light.intensity=active?18:0})}
-let zt=performance.now(),Ut=0;function ae(k){requestAnimationFrame(ae);const Bt=Math.max(0,(k-zt)/1e3),jt=ge(Bt,.001,.04);zt=k,Ut++;const le=v==="play"||v==="menu";v==="play"?Tt(jt):v==="menu"?(d.s+=16*jt,d.w.forEach(Ct=>Ct.angle+=16/bs*jt),f.forEach(Ct=>{nt(Ct,jt),E0(Ct,!1,Ct.signal),Ct.s<d.s-wa&&vt(Ct,150,Cs)})):PT(_n);const Me=-d.s;for(const Ct of f){const ue=Ct.s-d.s,Ce=-Ct.s;Ct.root.visible=ue<Cs&&ue>-wa,Ct.root.position.set(ei(Ce)+Ct.d,0,Ce),Ct.root.rotation.y=Hl(Ce)-Math.atan((Ct.lat+Ct.kick)/Math.max(Ct.v,6))+Ct.spin,Ct.body.rotation.x=In(Ct.body.rotation.x,Ct.acc*.004,6,jt),le&&Ct.wheels.forEach(Gn=>{Gn.spin.rotation.x-=Ct.v*jt/(Ct.truck?.493:.365),Ct.truck&&Gn.front&&(Gn.pivot.rotation.y=ge(-Math.atan((Ct.lat+Ct.kick)/Math.max(Ct.v,6)),-.28,.28))}),Ct.detail.forEach(Gn=>Gn.visible=ue<110)}r.root.position.set(ei(Me)+d.d,0,Me),r.root.rotation.y=Hl(Me)-d.psi,l.rotation.set(d.pitch*.7,0,d.roll*.7),Mt();for(const Ct in r.bodies){const ue=r.bodies[Ct];ue.root.visible&&(ue.body.rotation.set(d.pitch,0,d.roll),ue.wheels.forEach(Ce=>{Ce.spin.rotation.x=-d.w[Ce.front?0:2].angle%(Math.PI*2),Ce.front&&(Ce.pivot.rotation.y=-d.delta)}),E0(ue,d.brake>.2,0))}const xe=r.hero;xe?.holder.visible&&(xe.holder.rotation.z=d.roll*.5*(xe.flipped?-1:1),xe.wheels.forEach((Ct,ue)=>{Ct.rotation.x=-d.w[ue<2?0:2].angle%(Math.PI*2),ue<2&&(Ct.rotation.y=-d.delta)})),le&&(C0.update(jt),MT.update(jt)),B(jt),X.spec=m,X.nitro=y,X.inside=w===1,X.tunnel=Jx(d.s),X.tunnelMix=gaplineTunnelAmount(d.s),X.wet=fi,X.tod=mA,X.passing=$,q4(d.s,k,jt,r.root,Jn,v==="pause"),gaplineUpdateEnvironmentLights(d.s);const wn=mA===2?1:mA===0?.4:0;n_(wn),u.mat.opacity=w===0?.045*wn+(fi?.02:0):0,u.meshes.forEach(Ct=>Ct.visible=u.mat.opacity>0),h(X.boosting,X.boosting||Q>0,w===0),Nn.shadowMap.needsUpdate=Ut%(gaplineGraphicsRuntime?.shadowEvery||2)===0,gaplineGraphicsRuntime?.reflections&&Ut%(gaplineGraphicsRuntime.reflectionEvery||2)===0&&$4(Jn,[r.root]),w===0&&gaplineGraphicsRuntime?.roadReflection&&Ut%gaplineGraphicsRuntime.roadReflectionEvery===0&&(r.root.visible=!1,a.position.set(r.root.position.x,1,r.root.position.z),a.update(Nn,Bn),r.root.visible=!0),w===1&&(x_(v==="pause"||v==="garage"?0:jt,X,Ut),v!=="pause"&&S_(jt,fi&&!X.tunnel,Math.abs(d.u),Ut),Ut%(gaplineGraphicsRuntime?.cockpitEvery||6)===0&&(r.root.updateMatrixWorld(),r.root.localToWorld(Vt.position.set(0,1.35,2.6)),r.root.localToWorld(kt.set(0,1,30)),Vt.lookAt(kt),r.root.visible=!1,Nn.setRenderTarget(_c),Nn.clear(),Nn.render(Bn,Vt),Nn.setRenderTarget(null),r.root.visible=!0)),At=Math.max(0,At-Bt*2.2),ct>0&&yt?(p.grade.uniforms.speed.value=v==="play"?ge((Math.abs(d.u)-32)/50,0,1)*(w===1?.018:.03)+(X.boosting?.012:0):0,p.grade.uniforms.fade.value=At*At,p.grade.uniforms.time.value=Ut%100,p.bloom.strength=Co[mA].bloom,p.render()):Nn.render(Bn,Jn),F_(X),W(jt),ne(Bt)}const Vt=new vA(24,2,.5,300),kt=Dn(0,0,0);let De=-1;function W(k){b=Math.max(0,b-k),s("pop").style.opacity=Math.min(1,b*2),J=In(J,qe.cash,5,k),Math.abs(J-qe.cash)<2&&(J=qe.cash);const Bt=uo(d.s);Bt!==De&&v==="play"&&(De>=0&&K(S0[Bt]),De=Bt);const jt=Math.abs(d.u)*2.237,le=Math.round(C*10)/10,Me=Te[z%Te.length];t("score",Math.floor(M).toLocaleString()),t("best",Math.max(qe.best,Math.floor(M)).toLocaleString()),t("cash",e(J)),t("mult",Math.floor(C)>1?"×"+le:""),s("multbar").style.opacity=C>1?1:0,s("multbar").firstElementChild.style.width=ge(1-Math.max(0,x)/1.5,0,1)*100+"%",t("time",`${Math.floor(U/60)}:${String(Math.floor(U%60)).padStart(2,"0")}`),t("goal",`${Me.text} · ${L}/${Me.n}`),t("crashx",`Crash bonus ×${ht().toFixed(2)}${d.reversing?" · REVERSE":""}`),t("speedbonus",jt>60?`SPEED BONUS ×${(jt/60).toFixed(2)}`:""),t("gear",d.reversing?"R":d.gear),t("spd",Math.round(jt)),s("rpm").style.width=ge(d.rpm/m.redline,0,1)*100+"%",s("nit").style.width=y+"%",s("tint").style.opacity=X.boosting&&v==="play"?.7:0}function Rt(k,Bt,jt){gaplineShowMenuTab("drive"),s("title").innerHTML=k,s("msg").textContent=Bt,s("go").textContent=jt,s("menu").hidden=!1,document.body.classList.remove("playing")}function Ft(){v==="play"&&(v="pause",$f(),dT(),Rt("PAUSED","Miami can wait.","KEEP DRIVING"))}function Wt(){v="play",s("menu").hidden=!0,document.body.classList.add("playing"),pT(),zt=performance.now()}s("newmap").onclick=()=>{newMap(),s("newmap").blur()},s("go").onclick=()=>{O_(),v!=="pause"&&pt(),Wt(),s("go").blur(),$n.active==="touch"&&document.documentElement.requestFullscreen?.().then(()=>screen.orientation?.lock?.("landscape")).catch(()=>{})};function newMap(){
+const gaplineAdvanced=gaplineCreateAdvancedSystems({scene:Bn,renderer:Nn,camera:Jn,traffic:f,instances:ID,tunnelInstances:KD,environmentMeshes:gaplineEnvironmentMeshes,lights:gaplineEnvironmentLights});
+let zt=performance.now(),Ut=0;function ae(k){requestAnimationFrame(ae);Nn.info.reset();const Bt=Math.max(0,(k-zt)/1e3),jt=ge(Bt,.001,.04);zt=k,Ut++;const le=v==="play"||v==="menu";v==="play"?Tt(jt):v==="menu"?(d.s+=16*jt,d.w.forEach(Ct=>Ct.angle+=16/bs*jt),f.forEach(Ct=>{nt(Ct,jt),E0(Ct,!1,Ct.signal),Ct.s<d.s-wa&&vt(Ct,150,Cs)})):PT(_n);const Me=-d.s;for(const Ct of f){const ue=Ct.s-d.s,Ce=-Ct.s;Ct.root.visible=ue<Cs&&ue>-wa,Ct.root.position.set(ei(Ce)+Ct.d,0,Ce),Ct.root.rotation.y=Hl(Ce)-Math.atan((Ct.lat+Ct.kick)/Math.max(Ct.v,6))+Ct.spin,Ct.body.rotation.x=In(Ct.body.rotation.x,Ct.acc*.004,6,jt),le&&Ct.wheels.forEach(Gn=>{Gn.spin.rotation.x-=Ct.v*jt/(Ct.truck?.493:.365),Ct.truck&&Gn.front&&(Gn.pivot.rotation.y=ge(-Math.atan((Ct.lat+Ct.kick)/Math.max(Ct.v,6)),-.28,.28))}),Ct.detail.forEach(Gn=>Gn.visible=ue<110)}r.root.position.set(ei(Me)+d.d,0,Me),r.root.rotation.y=Hl(Me)-d.psi,l.rotation.set(d.pitch*.7,0,d.roll*.7),Mt();for(const Ct in r.bodies){const ue=r.bodies[Ct];ue.root.visible&&(ue.body.rotation.set(d.pitch,0,d.roll),ue.wheels.forEach(Ce=>{Ce.spin.rotation.x=-d.w[Ce.front?0:2].angle%(Math.PI*2),Ce.front&&(Ce.pivot.rotation.y=-d.delta)}),E0(ue,d.brake>.2,0))}const xe=r.hero;xe?.holder.visible&&(xe.holder.rotation.z=d.roll*.5*(xe.flipped?-1:1),xe.wheels.forEach((Ct,ue)=>{Ct.rotation.x=-d.w[ue<2?0:2].angle%(Math.PI*2),ue<2&&(Ct.rotation.y=-d.delta)})),le&&(C0.update(jt),MT.update(jt)),B(jt),X.spec=m,X.nitro=y,X.inside=w===1,X.tunnel=Jx(d.s),X.tunnelMix=gaplineTunnelAmount(d.s),X.wet=fi,X.tod=mA,X.passing=$,q4(d.s,k,jt,r.root,Jn,v==="pause"),gaplineUpdateEnvironmentLights(d.s),gaplineAdvanced.update(jt,gaplineGraphicsRuntime||gaplineGraphicsCurrent());const wn=mA===2?1:mA===0?.4:0;n_(wn),u.mat.opacity=w===0?.045*wn+(fi?.02:0):0,u.meshes.forEach(Ct=>Ct.visible=u.mat.opacity>0),h(X.boosting,X.boosting||Q>0,w===0),Nn.shadowMap.needsUpdate=Ut%(gaplineGraphicsRuntime?.shadowEvery||2)===0,gaplineGraphicsRuntime?.reflections&&Ut%(gaplineGraphicsRuntime.reflectionEvery||2)===0&&$4(Jn,[r.root]),w===0&&gaplineGraphicsRuntime?.roadReflection&&Ut%gaplineGraphicsRuntime.roadReflectionEvery===0&&(r.root.visible=!1,a.position.set(r.root.position.x,1,r.root.position.z),a.update(Nn,Bn),r.root.visible=!0),w===1&&(x_(v==="pause"||v==="garage"?0:jt,X,Ut),v!=="pause"&&S_(jt,fi&&!X.tunnel,Math.abs(d.u),Ut),Ut%(gaplineGraphicsRuntime?.cockpitEvery||6)===0&&(r.root.updateMatrixWorld(),r.root.localToWorld(Vt.position.set(0,1.35,2.6)),r.root.localToWorld(kt.set(0,1,30)),Vt.lookAt(kt),r.root.visible=!1,Nn.setRenderTarget(_c),Nn.clear(),Nn.render(Bn,Vt),Nn.setRenderTarget(null),r.root.visible=!0)),At=Math.max(0,At-Bt*2.2),ct>0&&yt?(p.grade.uniforms.speed.value=v==="play"?ge((Math.abs(d.u)-32)/50,0,1)*(w===1?.018:.03)+(X.boosting?.012:0):0,p.grade.uniforms.fade.value=At*At,p.grade.uniforms.time.value=Ut%100,p.bloom.strength=Co[mA].bloom,p.render()):Nn.render(Bn,Jn),F_(X),W(jt),ne(Bt)}const Vt=new vA(24,2,.5,300),kt=Dn(0,0,0);let De=-1;function W(k){b=Math.max(0,b-k),s("pop").style.opacity=Math.min(1,b*2),J=In(J,qe.cash,5,k),Math.abs(J-qe.cash)<2&&(J=qe.cash);const Bt=uo(d.s);Bt!==De&&v==="play"&&(De>=0&&K(S0[Bt]),De=Bt);const jt=Math.abs(d.u)*2.237,le=Math.round(C*10)/10,Me=Te[z%Te.length];t("score",Math.floor(M).toLocaleString()),t("best",Math.max(qe.best,Math.floor(M)).toLocaleString()),t("cash",e(J)),t("mult",Math.floor(C)>1?"×"+le:""),s("multbar").style.opacity=C>1?1:0,s("multbar").firstElementChild.style.width=ge(1-Math.max(0,x)/1.5,0,1)*100+"%",t("time",`${Math.floor(U/60)}:${String(Math.floor(U%60)).padStart(2,"0")}`),t("goal",`${Me.text} · ${L}/${Me.n}`),t("crashx",`Crash bonus ×${ht().toFixed(2)}${d.reversing?" · REVERSE":""}`),t("speedbonus",jt>60?`SPEED BONUS ×${(jt/60).toFixed(2)}`:""),t("gear",d.reversing?"R":d.gear),t("spd",Math.round(jt)),s("rpm").style.width=ge(d.rpm/m.redline,0,1)*100+"%",s("nit").style.width=y+"%",s("tint").style.opacity=X.boosting&&v==="play"?.7:0}function Rt(k,Bt,jt){gaplineShowMenuTab("drive"),s("title").innerHTML=k,s("msg").textContent=Bt,s("go").textContent=jt,s("menu").hidden=!1,document.body.classList.remove("playing")}function Ft(){v==="play"&&(v="pause",$f(),dT(),Rt("PAUSED","Miami can wait.","KEEP DRIVING"))}function Wt(){v="play",s("menu").hidden=!0,document.body.classList.add("playing"),pT(),zt=performance.now()}s("newmap").onclick=()=>{newMap(),s("newmap").blur()},s("go").onclick=()=>{O_(),v!=="pause"&&pt(),Wt(),s("go").blur(),$n.active==="touch"&&document.documentElement.requestFullscreen?.().then(()=>screen.orientation?.lock?.("landscape")).catch(()=>{})};function newMap(){
  gaplineMapGenerate(),ID.forEach(k=>k.first=null),KD.forEach(k=>k.first=null),De=-1,pt(),K("NEW RANDOM ROUTE");
 }
 let _t="menu";function wt(){const k=nr.find(jt=>jt.id===qe.car),Bt=(jt,le)=>`<span>${jt}</span><i><b style="width:${ge(le,.06,1)*100}%"></b></i>`;s("garage").innerHTML=`<div class="ghead"><h2>GARAGE</h2><span>Banked cash <b>${e(qe.cash)}</b></span><button data-g="close">CLOSE (J)</button></div>
       <h3>VEHICLES</h3><div class="grid">`+nr.map(jt=>{const le=qe.owned.includes(jt.id),Me=jt.id===qe.car;return`<div class="card ${Me?"on":""}"><b>${jt.name}</b><br>${jt.cls} · ${jt.m} kg · ${Math.round(jt.top*2.237)} mph · ${jt.cyl} cyl
         <div class="st">${Bt("Accel",jt.power/jt.m*750)}${Bt("Speed",(jt.top-60)/35)}${Bt("Grip",(jt.grip-.85)/.35)}${Bt("Braking",(jt.brake-.8)/.5)}${Bt("Steering",(jt.steer-.8)/.4)}</div>
         ${le?"OWNED":"🔒 "+e(jt.price)}<br><button data-g="car" data-id="${jt.id}" ${Me||!le&&qe.cash<jt.price?"disabled":""}>${Me?"SELECTED":le?"DRIVE":"BUY"}</button></div>`}).join("")+`</div><h3>UPGRADES · ${k.name}</h3><div class="grid">`+Object.entries(sy).map(([jt,[le,Me]])=>{const xe=yg(k.id,jt);return`<div class="card"><b>${le}</b> ${"■".repeat(xe)}${"□".repeat(3-xe)}<br>${Me}<br><button data-g="part" data-id="${jt}" ${xe>=3||qe.cash<yf[xe]?"disabled":""}>${xe>=3?"MAXED":"LEVEL "+(xe+1)+" · "+e(yf[xe])}</button></div>`}).join("")+`<p style="margin:18px 0 4px;color:#a9a49c;font-size:11px">Optional 3D models: <a href="./models/CREDITS.md" target="_blank" rel="noopener" style="color:#38e8ff">CC BY 4.0 credits</a>. Procedural fallback remains available.</p></div>`}function qt(k){k!==!s("garage").hidden&&(k?(_t=v,v="garage",$f(),dT(),wt()):(v=_t,v==="play"&&pT(),zt=performance.now()),s("garage").hidden=!k)}s("garage").onclick=k=>{const Bt=k.target.closest("button");if(!Bt||Bt.disabled)return;const{g:jt,id:le}=Bt.dataset;if(jt==="close")return qt(!1);if(jt==="car"){const Me=nr.find(xe=>xe.id===le);if(!qe.owned.includes(le)){if(qe.cash<Me.price)return;qe.cash-=Me.price,qe.owned.push(le)}qe.car=le,r.paint.color.set(Me.color),r.bodies[le]&&r.bodies[le].paint.color.set(Me.color),m=Cf(),gaplineEnsureModel(r,le)}if(jt==="part"){const Me=yg(qe.car,le);if(Me>=3||qe.cash<yf[Me])return;qe.cash-=yf[Me],(qe.parts[qe.car]=qe.parts[qe.car]||{})[le]=Me+1}rT(),m=Cf(),J=qe.cash,wt()},s("garagebtn").onclick=()=>qt(!0);let ve=0;const $e=[14225455,15921906,789776,16723349,42948,16106496,1331912,0x9aa7b2,0xb51f2a],Ie={KeyC:()=>{w=(w+1)%3,Jn.fov=66,K(["CHASE CAMERA","COCKPIT","HOOD CAMERA"][w])},KeyG:()=>{T=!T,Pt(),K(T?"AUTOMATIC":"MANUAL · E / Q to shift")},KeyT:()=>{ZE((mA+1)%3),At=1,K(Co[mA].name)},KeyY:()=>{$E(!fi),Pt()},KeyK:()=>{const k=fe($e[++ve%$e.length]);r.paint.color.copy(k),r.bodies[qe.car]&&r.bodies[qe.car].paint.color.copy(k)},KeyE:()=>{v==="play"&&qf(d,m,1)&&x0(d,m)},KeyQ:()=>{v==="play"&&qf(d,m,-1)&&x0(d,m)},KeyR:()=>{v==="play"&&(Object.assign(d,{d:kr[2],psi:0,v:0,r:0,u:12,gear:2,reversing:!1}),d.w.forEach(k=>{k.omega=12/bs,k.alpha=0}),f.forEach(k=>{Math.abs(k.s-d.s)<25&&vt(k,100,250)}))},KeyH:()=>{E=.45},KeyM:()=>newMap(),KeyN:()=>K(Q_()?"SOUND OFF":"SOUND ON"),KeyP:()=>v==="pause"?Wt():Ft(),Escape:()=>s("garage").hidden?v==="pause"?Wt():Ft():qt(!1),KeyJ:()=>qt(s("garage").hidden),KeyV:()=>{if(v==="play"){const k=Gt();k&&K(`BANKED ${e(k)}`,"#38e8ff")}},KeyU:()=>{const k=Qz();m=Cf(),K(k?"SPORT DAMPERS":"COMFORT DAMPERS")},KeyZ:()=>E_(),KeyB:()=>ly.forEach(k=>k.visible=!k.visible),KeyI:()=>{yt=!yt,K(yt?"EFFECTS ON":"EFFECTS OFF")}};function _n(k){!s("garage").hidden&&k!=="KeyJ"&&k!=="Escape"||Ie[k]?.()}document.addEventListener("visibilitychange",()=>{document.hidden&&Ft()}),G_({action:_n,changed:()=>{for(const k of document.querySelectorAll("[data-mode]"))k.classList.toggle("on",k.dataset.mode===$n.mode);for(const k of document.querySelectorAll("[data-steering]"))k.classList.toggle("on",k.dataset.steering===$n.steering);t("detected",$n.mode==="auto"?`Detected: ${$n.detected==="touch"?"touch device":"keyboard / mouse"}`:""),gaplineSyncGraphicsUI()},isDriving:()=>v==="play"});for(const k of document.querySelectorAll("[data-mode]"))k.onclick=()=>{j_(k.dataset.mode),k.blur()};for(const k of document.querySelectorAll("[data-steering]"))k.onclick=()=>{k_(k.dataset.steering),k.blur()};for(const k of document.querySelectorAll("[data-menu-tab]"))k.onclick=()=>gaplineShowMenuTab(k.dataset.menuTab);s("settings-back").onclick=()=>gaplineShowMenuTab("drive");for(const k of document.querySelectorAll("[data-graphics]"))k.onclick=()=>{gaplineSetGraphics(k.dataset.graphics),k.blur()};r.paint.color.set(nr.find(k=>k.id===qe.car).color),r.bodies[qe.car]&&r.bodies[qe.car].paint.color.set(nr.find(k=>k.id===qe.car).color),ZE(2),$E(!1),pt(),Pt(),gaplineApplyGraphics(),requestAnimationFrame(ae);function gaplineModelDebug(){return Object.fromEntries([...gaplineModelCache].map(([id,car])=>[id,{wheels:car.wheels.map(w=>({front:w.front,spin:w.spin.rotation.x,steer:w.pivot.rotation.y,pivot:w.pivot.position.toArray()})),bounds:(()=>{const b=gaplineModelBox(car.model),s=gaplineModelSize(b);return s.toArray()})()}]))}
-window.__gapline={car:d,action:_n,state:()=>v,setS:k=>{d.s=k,f.forEach(Bt=>vt(Bt,30,Cs))},visual:()=>({time:mA,wet:fi,camera:w,fxaa:p.fxaa.enabled,road:!!ch.map&&!!ch.roughnessMap&&!!ch.bumpMap,cars:nr.map(k=>k.id),selected:qe.car,models:[...gaplineModelCache.keys()],modelStatus:r.modelStatus||null,skins:Object.keys(gaplineSkinCache),cameraPosition:Jn.position.toArray()}),graphics:()=>({choice:gaplineGraphicsChoice,effective:gaplineGraphicsRuntime?.label,level:ct,pixelRatio:ut,msaa:gaplineGraphicsRuntime?.msaaSamples,fxaa:p.fxaa.enabled,reflections:gaplineGraphicsRuntime?.reflections,environment:gaplineGraphicsRuntime?.environment,auto:gaplineGraphicsChoice==="auto"}),setGraphics:gaplineSetGraphics,frameTime:ne,environment:()=>({status:gaplineEnvironmentStatus.status,loaded:[...gaplineEnvironmentStatus.loaded],failed:[...gaplineEnvironmentStatus.failed],meshes:gaplineEnvironmentMeshes.length,visibleMeshes:gaplineEnvironmentMeshes.filter(k=>k.mesh.visible).length,lights:gaplineEnvironmentLights.filter(k=>k.visible).length}),modelInfo:gaplineModelDebug}}const nI=Object.freeze(Object.defineProperty({__proto__:null,start:eI},Symbol.toStringTag,{value:"Module"}));</script>
+window.__gapline={car:d,action:_n,state:()=>v,setS:k=>{d.s=k,f.forEach(Bt=>vt(Bt,30,Cs))},visual:()=>({time:mA,wet:fi,camera:w,fov:Jn.fov,fxaa:p.fxaa.enabled,road:!!ch.map&&!!ch.roughnessMap&&!!ch.bumpMap,cars:nr.map(k=>k.id),selected:qe.car,models:[...gaplineModelCache.keys()],modelStatus:r.modelStatus||null,skins:Object.keys(gaplineSkinCache),cameraPosition:Jn.position.toArray()}),graphics:()=>({choice:gaplineGraphicsChoice,effective:gaplineGraphicsRuntime?.label,level:ct,pixelRatio:ut,msaa:gaplineGraphicsRuntime?.msaaSamples,fxaa:p.fxaa.enabled,reflections:gaplineGraphicsRuntime?.reflections,environment:gaplineGraphicsRuntime?.environment,auto:gaplineGraphicsChoice==="auto"}),systems:()=>gaplineAdvanced.status(),setGraphics:gaplineSetGraphics,frameTime:ne,environment:()=>({status:gaplineEnvironmentStatus.status,loaded:[...gaplineEnvironmentStatus.loaded],failed:[...gaplineEnvironmentStatus.failed],meshes:gaplineEnvironmentMeshes.length,visibleMeshes:gaplineEnvironmentMeshes.filter(k=>k.mesh.visible).length,lights:gaplineEnvironmentLights.filter(k=>k.visible).length}),modelInfo:gaplineModelDebug,debug:{advanced:()=>gaplineAdvanced.inspect(),rigs:()=>r.bodies,modelCandidates:scene=>gaplineModelCandidates(scene,"roma")}}}const nI=Object.freeze(Object.defineProperty({__proto__:null,start:eI},Symbol.toStringTag,{value:"Module"}));</script>
     <style rel="stylesheet" crossorigin>@font-face{font-family:"Barlow Condensed";font-style:normal;font-weight:500;font-display:swap;src:url("fonts/BarlowCondensed-Medium.ttf") format("truetype")}@font-face{font-family:"Barlow Condensed";font-style:normal;font-weight:600;font-display:swap;src:url("fonts/BarlowCondensed-SemiBold.ttf") format("truetype")}@font-face{font-family:"Barlow Condensed";font-style:normal;font-weight:800;font-display:swap;src:url("fonts/BarlowCondensed-ExtraBold.ttf") format("truetype")};@layer components;@layer properties{@supports (((-webkit-hyphens:none)) and (not (margin-trim:inline))) or ((-moz-orient:inline) and (not (color:rgb(from red r g b)))){*,:before,:after,::backdrop{--tw-rotate-x:initial;--tw-rotate-y:initial;--tw-rotate-z:initial;--tw-skew-x:initial;--tw-skew-y:initial;--tw-shadow:0 0 #0000;--tw-shadow-color:initial;--tw-shadow-alpha:100%;--tw-inset-shadow:0 0 #0000;--tw-inset-shadow-color:initial;--tw-inset-shadow-alpha:100%;--tw-ring-color:initial;--tw-ring-shadow:0 0 #0000;--tw-inset-ring-color:initial;--tw-inset-ring-shadow:0 0 #0000;--tw-ring-inset:initial;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-offset-shadow:0 0 #0000;--tw-blur:initial;--tw-brightness:initial;--tw-contrast:initial;--tw-grayscale:initial;--tw-hue-rotate:initial;--tw-invert:initial;--tw-opacity:initial;--tw-saturate:initial;--tw-sepia:initial;--tw-drop-shadow:initial;--tw-drop-shadow-color:initial;--tw-drop-shadow-alpha:100%;--tw-drop-shadow-size:initial}}}@layer theme{:root,:host{--font-sans:ui-sans-serif,system-ui,sans-serif,"Apple Color Emoji","Segoe UI Emoji","Segoe UI Symbol","Noto Color Emoji";--font-mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;--default-font-family:var(--font-sans);--default-mono-font-family:var(--font-mono)}}@layer base{*,:after,:before,::backdrop{box-sizing:border-box;border:0 solid;margin:0;padding:0}::file-selector-button{box-sizing:border-box;border:0 solid;margin:0;padding:0}html,:host{-webkit-text-size-adjust:100%;tab-size:4;line-height:1.5;font-family:var(--default-font-family,ui-sans-serif,system-ui,sans-serif,"Apple Color Emoji","Segoe UI Emoji","Segoe UI Symbol","Noto Color Emoji");font-feature-settings:var(--default-font-feature-settings,normal);font-variation-settings:var(--default-font-variation-settings,normal);-webkit-tap-highlight-color:transparent}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;-webkit-text-decoration:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,samp,pre{font-family:var(--default-mono-font-family,ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace);font-feature-settings:var(--default-mono-font-feature-settings,normal);font-variation-settings:var(--default-mono-font-variation-settings,normal);font-size:1em}small{font-size:80%}sub,sup{vertical-align:baseline;font-size:75%;line-height:0;position:relative}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}:-moz-focusring{outline:auto}progress{vertical-align:baseline}summary{display:list-item}ol,ul,menu{list-style:none}img,svg,video,canvas,audio,iframe,embed,object{vertical-align:middle;display:block}img,video{max-width:100%;height:auto}button,input,select,optgroup,textarea{font:inherit;font-feature-settings:inherit;font-variation-settings:inherit;letter-spacing:inherit;color:inherit;opacity:1;background-color:#0000;border-radius:0}::file-selector-button{font:inherit;font-feature-settings:inherit;font-variation-settings:inherit;letter-spacing:inherit;color:inherit;opacity:1;background-color:#0000;border-radius:0}:where(select:is([multiple],[size])) optgroup{font-weight:bolder}:where(select:is([multiple],[size])) optgroup option{padding-inline-start:20px}::file-selector-button{margin-inline-end:4px}::placeholder{opacity:1}@supports (not ((-webkit-appearance:-apple-pay-button))) or (contain-intrinsic-size:1px){::placeholder{color:currentColor}@supports (color:color-mix(in lab,red,red)){::placeholder{color:color-mix(in oklab,currentcolor 50%,transparent)}}}textarea{resize:vertical}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-date-and-time-value{min-height:1lh;text-align:inherit}::-webkit-datetime-edit{display:inline-flex}::-webkit-datetime-edit-fields-wrapper{padding:0}::-webkit-datetime-edit{padding-block:0}::-webkit-datetime-edit-year-field{padding-block:0}::-webkit-datetime-edit-month-field{padding-block:0}::-webkit-datetime-edit-day-field{padding-block:0}::-webkit-datetime-edit-hour-field{padding-block:0}::-webkit-datetime-edit-minute-field{padding-block:0}::-webkit-datetime-edit-second-field{padding-block:0}::-webkit-datetime-edit-millisecond-field{padding-block:0}::-webkit-datetime-edit-meridiem-field{padding-block:0}::-webkit-calendar-picker-indicator{line-height:1}:-moz-ui-invalid{box-shadow:none}button,input:where([type=button],[type=reset],[type=submit]){appearance:button}::file-selector-button{appearance:button}::-webkit-inner-spin-button{height:auto}::-webkit-outer-spin-button{height:auto}[hidden]:where(:not([hidden=until-found])){display:none!important}}@layer utilities{.visible{visibility:visible}.relative{position:relative}.static{position:static}.grid{display:grid}.hidden{display:none}.transform{transform:var(--tw-rotate-x,)var(--tw-rotate-y,)var(--tw-rotate-z,)var(--tw-skew-x,)var(--tw-skew-y,)}.resize{resize:both}.italic{font-style:italic}.ring{--tw-ring-shadow:var(--tw-ring-inset,)0 0 0 calc(1px + var(--tw-ring-offset-width))var(--tw-ring-color,currentcolor);box-shadow:var(--tw-inset-shadow),var(--tw-inset-ring-shadow),var(--tw-ring-offset-shadow),var(--tw-ring-shadow),var(--tw-shadow)}.blur{--tw-blur:blur(8px);filter:var(--tw-blur,)var(--tw-brightness,)var(--tw-contrast,)var(--tw-grayscale,)var(--tw-hue-rotate,)var(--tw-invert,)var(--tw-saturate,)var(--tw-sepia,)var(--tw-drop-shadow,)}.filter{filter:var(--tw-blur,)var(--tw-brightness,)var(--tw-contrast,)var(--tw-grayscale,)var(--tw-hue-rotate,)var(--tw-invert,)var(--tw-saturate,)var(--tw-sepia,)var(--tw-drop-shadow,)}}html,body{background:#07090d;height:100%;margin:0;overflow:hidden}body{color:#f4efe6;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;font:700 14px Barlow Condensed,Arial Narrow,system-ui,sans-serif}#stage canvas{display:block;position:fixed;inset:0}[hidden]{display:none!important}button{cursor:pointer;font-family:inherit}#tint{z-index:1;pointer-events:none;opacity:0;transition:opacity .15s;position:fixed;inset:0;box-shadow:inset 0 0 160px #1ea8ff}.hud{z-index:2;text-shadow:0 2px 10px #000;letter-spacing:2px;font-variant-numeric:tabular-nums;pointer-events:none;position:fixed}.hud label{color:#a9a49c;font-weight:800}.sub{color:#a9a49c;font-size:14px}#tl{left:16px;top:max(12px,env(safe-area-inset-top))}#score{letter-spacing:1px;font:800 56px/1 Barlow Condensed,sans-serif}.cash{color:#38e8ff}#tr{right:16px;top:max(12px,env(safe-area-inset-top));text-align:right}#time{font:800 44px/1 Barlow Condensed,sans-serif}.chip{pointer-events:auto;color:#f4efe6;letter-spacing:2px;background:#0008;border:1px solid #fff2;border-radius:3px;margin-top:6px;padding:4px 12px;font-weight:800}.goal{color:#c3a2ff;margin-top:6px}#tc{text-align:center;top:8px;left:50%;transform:translate(-50%)}#mult{color:#ffb13b;text-shadow:0 0 22px #ff9a1a88;min-height:66px;font:800 66px/1 Barlow Condensed,sans-serif}#multbar{background:#fff2;border-radius:2px;width:190px;height:4px;transition:opacity .2s}#multbar i{background:#ffb13b;height:100%;display:block}#br{right:max(18px,env(safe-area-inset-right));text-align:right;bottom:14px}#speedbonus{color:#ffb13b;font-size:17px;font-weight:800}.speed{justify-content:flex-end;align-items:baseline;gap:14px;display:flex}#spd{font:800 118px/.95 Barlow Condensed,sans-serif}#gear{color:#ffb13b;font-size:50px;font-weight:800}.unit{color:#a9a49c;font-weight:800}.unit.nitro{color:#6fb6ff99}.bar{background:#fff3;width:230px;height:5px;margin:6px 0 0 auto}.bar i{width:0;height:100%;display:block}.bar.rpm i{background:linear-gradient(90deg,#f4efe6 0 70%,#ffb13b,#ff4a2a) 0 0/230px 100%}.bar.nit i{background:#5fd8ff}#pop{z-index:2;text-align:center;letter-spacing:2px;text-shadow:0 3px 10px #000;opacity:0;pointer-events:none;font-size:clamp(22px,4vw,40px);font-weight:800;position:fixed;top:17%;left:0;right:0}#crash{z-index:3;pointer-events:none;text-align:center;text-shadow:0 0 18px #f03;background:radial-gradient(#0000 35%,#c0001877);padding-top:26vh;font:italic 800 clamp(48px,9vw,90px) Barlow Condensed,sans-serif;animation:2.4s forwards crash;position:fixed;inset:0}#crash small{font-size:22px;display:block}@keyframes crash{0%{opacity:0;transform:scale(1.15)}8%,70%{opacity:1;transform:none}to{opacity:0}}#menu{z-index:6;touch-action:pan-y;text-align:center;background:#0a0c14e8;border:1px solid #ff5fa877;border-radius:8px 28px;width:min(520px,94vw);max-height:94dvh;padding:18px 24px;position:fixed;top:50%;left:50%;overflow:auto;transform:translate(-50%,-50%)}#title{margin:0;font:italic 800 46px/1.1 Barlow Condensed,sans-serif}#title span{color:#ff5fa8}#menu p{color:#d5dbe8;margin:8px 0;font:500 13px/1.7 system-ui,sans-serif}.row{justify-content:center;gap:10px;display:flex}#go,#garagebtn{color:#14060e;letter-spacing:1px;background:#ff5fa8;border:0;border-radius:4px 14px;padding:10px 30px;font-size:21px;font-weight:800}#garagebtn{background:#38e8ff;padding-inline:18px}.opts{gap:6px;margin-top:12px;display:grid}.opts b{color:#a9a49c;letter-spacing:1px;margin-right:8px}.opts button{color:#fff;background:#171a30;border:1px solid #fff2;border-radius:3px 8px;margin:2px;padding:4px 10px;font-weight:800}.opts button.on{color:#38e8ff;border-color:#38e8ff}.opts small{color:#8b93a6;display:block}body:not(.is-touch) .touchonly,body.is-touch .keys{display:none}#garage{z-index:10;touch-action:pan-y;background:#070813f4;padding:20px;font:500 13px system-ui,sans-serif;position:fixed;inset:0;overflow:auto}.ghead{flex-wrap:wrap;align-items:center;gap:16px;display:flex}#garage h2{color:#38e8ff;margin:0;font:italic 800 30px Barlow Condensed,sans-serif}#garage h3{color:#b98cff;margin:16px 0 6px}.grid{grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;display:grid}.card{background:#101326;border:1px solid #fff2;border-radius:6px 18px;padding:12px}.card.on{border-color:#38e8ff;box-shadow:0 0 14px #38e8ff44}.st{grid-template-columns:64px 1fr;gap:3px 6px;margin:8px 0;font-size:11px;display:grid}.st i{background:#fff1;height:5px;margin-top:5px}.st i b{background:linear-gradient(90deg,#38e8ff,#b98cff);height:100%;display:block}#garage button{color:#fff;background:#171a30;border:1px solid #7b5cff;border-radius:4px 10px;margin-top:6px;padding:7px 12px;font-weight:700}#garage button:disabled{opacity:.4;cursor:default}#touch{display:none}body.is-touch.playing #touch{display:block}#touch button{pointer-events:auto;touch-action:none;color:#fff;letter-spacing:1px;background:#0c101870;border:1px solid #ffffff40;border-radius:14px;font-weight:800}#touch button.on{background:#38e8ff66;border-color:#38e8ff}.tools{z-index:4;gap:6px;display:flex;position:fixed;top:92px;left:50%;transform:translate(-50%)}.tools button{padding:5px 9px;font-size:12px}.steer{z-index:4;left:max(12px,env(safe-area-inset-left));bottom:max(12px,env(safe-area-inset-bottom));position:fixed}.arrows{gap:10px;display:flex}.pad.big{width:clamp(68px,11vw,100px);height:clamp(78px,24vh,110px);font-size:30px}#slider{touch-action:none;background:#0c101870;border:1px solid #ffffff40;border-radius:44px;width:clamp(200px,30vw,300px);height:88px;display:none;position:relative}#slider span{color:#fff8;pointer-events:none;place-items:center;display:grid;position:absolute;inset:0}#knob{pointer-events:none;background:#38e8ff88;border-radius:50%;width:64px;height:64px;position:absolute;top:11px;left:calc(50% - 32px)}.tiltnote{color:#fff8;display:none}body[data-steer=slider] .arrows,body[data-steer=tilt] .arrows{display:none}body[data-steer=slider] #slider,body[data-steer=tilt] .tiltnote{display:block}.pedals{z-index:4;right:max(12px,env(safe-area-inset-right));bottom:max(12px,env(safe-area-inset-bottom));align-items:flex-end;gap:8px;display:flex;position:fixed}.pedals .col{flex-direction:column;gap:8px;display:flex}.pedals .pad{width:clamp(62px,9vw,88px);height:clamp(48px,13vh,66px)}.pedals .brake{height:clamp(78px,24vh,110px);border-color:#ff5a4a99!important}.pedals .gas{height:clamp(130px,40vh,190px);border-color:#2fd46a99!important}.shift{gap:4px;display:none}body.manual .shift{display:flex}.shift .pad{font-size:22px;width:calc(clamp(62px,9vw,88px)/2 - 2px)!important}body.is-touch #br{text-align:center;bottom:6px;left:50%;right:auto;transform:translate(-50%)}body.is-touch #spd{font-size:54px}body.is-touch #gear{font-size:28px}body.is-touch .bar{width:140px;margin:4px auto 0}body.is-touch .speed{justify-content:center}body.is-touch .unit,body.is-touch #speedbonus{display:none}body.is-touch #tr .chip{padding:8px 16px}@media(max-height:520px){#score{font-size:34px}#time{font-size:28px}#mult{min-height:38px;font-size:38px}.sub{font-size:11px}#crashx{display:none}.tools{top:56px}.pad.big{width:72px;height:76px}.pedals .pad{width:60px;height:44px}.pedals .brake{height:72px}.pedals .gas{height:128px}.pedals .col{gap:6px}#title{font-size:30px}#menu{padding:10px 16px}}#rotate{display:none}@media(orientation:portrait){body.is-touch.playing #rotate{z-index:8;pointer-events:none;text-shadow:0 2px 8px #000;flex-direction:column;align-items:center;font-size:20px;display:flex;position:fixed;top:34%;left:0;right:0}#rotate div{font-size:54px}body.is-touch .tools{flex-wrap:wrap;justify-content:center;width:90vw;top:190px}}.fatal{z-index:20;text-align:center;background:#07090d;place-items:center;padding:20px;font-size:22px;display:grid;position:fixed;inset:0}.menu-tabs{display:flex;gap:6px;margin:-4px 0 14px;border-bottom:1px solid #fff2}.menu-tabs button{color:#a9a49c;background:#171a30;border:1px solid #fff2;border-radius:4px 10px;padding:6px 16px;font-weight:800;letter-spacing:1px}.menu-tabs button.on{color:#38e8ff;border-color:#38e8ff}.menu-panel[hidden]{display:none!important}.settings-title{margin:0 0 4px;color:#38e8ff;font:italic 800 30px/1.1 Barlow Condensed,sans-serif}.graphics-options{margin-top:8px}.graphics-options small{line-height:1.5;max-width:440px;margin:8px auto}.graphics-status{color:#ffb13b;letter-spacing:1px;margin-top:8px;font-weight:800}#settings-back{color:#14060e;letter-spacing:1px;background:#38e8ff;border:0;border-radius:4px 14px;padding:10px 22px;font-size:18px;font-weight:800}@property --tw-rotate-x{syntax:"*";inherits:false}@property --tw-rotate-y{syntax:"*";inherits:false}@property --tw-rotate-z{syntax:"*";inherits:false}@property --tw-skew-x{syntax:"*";inherits:false}@property --tw-skew-y{syntax:"*";inherits:false}@property --tw-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-shadow-color{syntax:"*";inherits:false}@property --tw-shadow-alpha{syntax:"<percentage>";inherits:false;initial-value:100%}@property --tw-inset-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-inset-shadow-color{syntax:"*";inherits:false}@property --tw-inset-shadow-alpha{syntax:"<percentage>";inherits:false;initial-value:100%}@property --tw-ring-color{syntax:"*";inherits:false}@property --tw-ring-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-inset-ring-color{syntax:"*";inherits:false}@property --tw-inset-ring-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-ring-inset{syntax:"*";inherits:false}@property --tw-ring-offset-width{syntax:"<length>";inherits:false;initial-value:0}@property --tw-ring-offset-color{syntax:"*";inherits:false;initial-value:#fff}@property --tw-ring-offset-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-blur{syntax:"*";inherits:false}@property --tw-brightness{syntax:"*";inherits:false}@property --tw-contrast{syntax:"*";inherits:false}@property --tw-grayscale{syntax:"*";inherits:false}@property --tw-hue-rotate{syntax:"*";inherits:false}@property --tw-invert{syntax:"*";inherits:false}@property --tw-opacity{syntax:"*";inherits:false}@property --tw-saturate{syntax:"*";inherits:false}@property --tw-sepia{syntax:"*";inherits:false}@property --tw-drop-shadow{syntax:"*";inherits:false}@property --tw-drop-shadow-color{syntax:"*";inherits:false}@property --tw-drop-shadow-alpha{syntax:"<percentage>";inherits:false;initial-value:100%}@property --tw-drop-shadow-size{syntax:"*";inherits:false}</style>
   </head>
   <body>
     <div id="root"></div>
-  </body>
-</html>
-iv>
   </body>
 </html>

@@ -32,6 +32,17 @@ export default defineConfig({
   preview: {
     allowedHosts: [".e2b.app"],
   },
+  build: {
+    rollupOptions: {
+      treeshake: {
+        // Optional garage/environment loaders are lazy; avoid retaining unused
+        // module side effects while keeping the single-file runtime intact.
+        moduleSideEffects: false,
+        propertyReadSideEffects: false,
+        tryCatchDeoptimization: false,
+      },
+    },
+  },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "src"),
