@@ -18,6 +18,12 @@ Source notes: the Need model is described by its source as a Need for Speed Most
 
 Draco decoder files are distributed by the Three.js project; see `draco/THREE-LICENSE.txt` for the Three.js MIT license and <https://github.com/google/draco/blob/master/LICENSE> for the Draco Apache 2.0 license. Licensing and redistribution approval for the prepared assets remains a separate release check.
 
+## Cockpit bare hands
+
+The optional cockpit hand meshes in `cockpit/bare_hands/` are derivative static meshes of **Masame's `hand-v1.glb`** (right hand, wrist, and short forearm). The source file is <https://github.com/Slymaster/masame/blob/develop/src-tauri/assets/hand/hand-v1.glb>; its SHA-256 and Git blob ID are recorded in `cockpit/bare_hands/SOURCES.json`.
+
+The upstream [asset credits](https://github.com/Slymaster/masame/blob/develop/src-tauri/assets/hand/CREDITS.md) identify the MakeHuman base mesh, macro targets, `game_engine` rig and weights, `young_asian_male` skin, and `hands01` targets as **CC0**. The Masame repository is **MIT** licensed; its notice is retained in `cockpit/bare_hands/LICENSE-Masame.txt`. The derivative meshes use the source's embedded skin texture, with a wheel-grip bake, left/right alignment and mirroring, a wrist-level trim, and unused-vertex removal. No Poly Haven asset is used for these hands. No endorsement by Masame, MakeHuman, or the asset authors is implied.
+
 ## Environment and lighting assets
 
 The files in `environment/` are Poly Haven assets released under **CC0 1.0 Universal** (<https://polyhaven.com/license>). They include street lamps, containers, seating, PBR surface textures, and the day/sunset/night HDRIs. `environment/SOURCES.json` records the source paths, SHA-256 hashes, and official Poly Haven URLs. Files were retrieved from public, unaffiliated CC0 GitHub mirrors and checked against those mirrors' manifests; the hashes verify the retrieved bytes, not independent provenance.

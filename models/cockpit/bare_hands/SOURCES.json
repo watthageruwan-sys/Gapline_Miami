@@ -1,0 +1,39 @@
+{
+  "source": {
+    "project": "Slymaster/masame",
+    "path": "src-tauri/assets/hand/hand-v1.glb",
+    "url": "https://github.com/Slymaster/masame/blob/develop/src-tauri/assets/hand/hand-v1.glb",
+    "downloadUrl": "https://raw.githubusercontent.com/Slymaster/masame/develop/src-tauri/assets/hand/hand-v1.glb",
+    "gitBlobSha": "0e73be7083cada37ed9b17172cdeb6edcf2857c4",
+    "sha256": "07b0e19ca7b264bcfa504131b38ff82ef1cd05a7984cf0157784604ce705de96",
+    "bytes": 529740,
+    "creditsUrl": "https://github.com/Slymaster/masame/blob/develop/src-tauri/assets/hand/CREDITS.md",
+    "repositoryLicense": "MIT",
+    "upstreamAssetCredits": "MakeHuman base mesh, macro targets, game_engine rig/weights, young_asian_male skin, and hands01 targets are identified as CC0 by the upstream CREDITS.md."
+  },
+  "derivative": {
+    "files": [
+      "left.glb",
+      "right.glb"
+    ],
+    "description": "Static wheel-grip bake of the source hand; left/right alignment and mirroring, wrist-level trim, unused vertex removal, and winding correction. Embedded source skin texture retained.",
+    "sourcePose": "wheel",
+    "trim": "source-space forearm trim at y = 0.025 metres before cockpit alignment",
+    "polyHavenAssetUsed": false
+  },
+  "files": {
+    "left.glb": {
+      "sha256": "bf9d2c32ab7f2d63a40109eafa532d30d95a55b6bbd0673b3027d7f3f8f0a857",
+      "bytes": 362052
+    },
+    "right.glb": {
+      "sha256": "e3569562992c3f8285e388b4289f0002861431e40e9d69f9f0ac52c7facef966",
+      "bytes": 362048
+    }
+  },
+  "notices": [
+    "README.md",
+    "LICENSE-Masame.txt",
+    "../../CREDITS.md"
+  ]
+}
