@@ -17,3 +17,11 @@ The fictional garage names and driving statistics are game content; they are not
 Source notes: the Need model is described by its source as a Need for Speed Most Wanted tribute, not as a verified M3 GTR. The Roma source describes its model as based on a CSR2 model. The GT500 source describes a test model with interior work in progress. The Impreza source page credits MAC ULT ARTS, while the asset metadata also contains `Mac CGI/MACCGI`; both names are retained because they differ.
 
 Draco decoder files are distributed by the Three.js project; see `draco/THREE-LICENSE.txt` for the Three.js MIT license and <https://github.com/google/draco/blob/master/LICENSE> for the Draco Apache 2.0 license. Licensing and redistribution approval for the prepared assets remains a separate release check.
+
+## Environment and lighting assets
+
+The files in `environment/` are Poly Haven assets released under **CC0 1.0 Universal** (<https://polyhaven.com/license>). They include street lamps, containers, seating, PBR surface textures, and the day/sunset/night HDRIs. `environment/SOURCES.json` records the source paths, SHA-256 hashes, and official Poly Haven URLs. Files were retrieved from public, unaffiliated CC0 GitHub mirrors and checked against those mirrors' manifests; the hashes verify the retrieved bytes, not independent provenance.
+
+## Bundled example vehicle
+
+`ferrari.glb` is the unchanged **Ferrari 458 Italia** example model by **vicent091036**, distributed by the Three.js r128 examples (<https://github.com/mrdoob/three.js/blob/r128/examples/models/gltf/ferrari.glb>). The model is attributed to vicent091036 and is marked **CC BY 4.0** (<https://creativecommons.org/licenses/by/4.0/>); the original Sketchfab page is <https://sketchfab.com/models/57bf6cc56931426e87494f554df1dab6>. This bundled example is separate from the prepared Bellavista GT (`ferrari-roma.glb`) and does not change the garage car mapping or vehicle physics. No endorsement by the author or Ferrari is implied.
